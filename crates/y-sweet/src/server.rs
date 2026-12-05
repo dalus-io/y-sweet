@@ -5529,4 +5529,342 @@ mod test {
         assert_eq!(observed(), [true, true, false]);
         deployed.stop().await;
     }
+
+    /// The tests main added with "Keep one copy of a document in memory while it loads and
+    /// unloads" (dalus-io/y-sweet#3), on this branch's mechanism: one shared load per doc
+    /// (`loading`), and GC that saves a doc before it drops it while writers wait for a
+    /// retired doc in `live_doc`. Main's per-doc lock is not here, so its lock-table checks
+    /// are checks of `loading`, and its lock wait is `doc_wait`.
+    mod one_copy_per_doc {
+        use super::*;
+
+        /// In-memory store whose reads and writes can be held back, so a test can fix the
+        /// order in which loads, saves and unloads meet.
+        #[derive(Clone)]
+        struct HeldStore {
+            data: Arc<DashMap<String, Vec<u8>>>,
+            reads: Arc<std::sync::atomic::AtomicUsize>,
+            read_gate: Arc<tokio::sync::Semaphore>,
+            write_gate: Arc<tokio::sync::Semaphore>,
+        }
+
+        impl HeldStore {
+            fn new(reads_open: bool, writes_open: bool) -> Self {
+                let gate = |open: bool| {
+                    Arc::new(tokio::sync::Semaphore::new(if open {
+                        tokio::sync::Semaphore::MAX_PERMITS
+                    } else {
+                        0
+                    }))
+                };
+                Self {
+                    data: Default::default(),
+                    reads: Default::default(),
+                    read_gate: gate(reads_open),
+                    write_gate: gate(writes_open),
+                }
+            }
+
+            fn open_reads(&self) {
+                self.read_gate.add_permits(1 << 20);
+            }
+
+            fn open_writes(&self) {
+                self.write_gate.add_permits(1 << 20);
+            }
+
+            fn reads(&self) -> usize {
+                self.reads.load(std::sync::atomic::Ordering::SeqCst)
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl Store for HeldStore {
+            async fn init(&self) -> y_sweet_core::store::Result<()> {
+                Ok(())
+            }
+
+            async fn get(&self, key: &str) -> y_sweet_core::store::Result<Option<Vec<u8>>> {
+                self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _open = self.read_gate.acquire().await.unwrap();
+                let value = self.data.get(key).map(|v| v.clone());
+                Ok(value)
+            }
+
+            async fn set(&self, key: &str, value: Vec<u8>) -> y_sweet_core::store::Result<()> {
+                let _open = self.write_gate.acquire().await.unwrap();
+                self.data.insert(key.to_owned(), value);
+                Ok(())
+            }
+
+            async fn remove(&self, key: &str) -> y_sweet_core::store::Result<()> {
+                self.data.remove(key);
+                Ok(())
+            }
+
+            async fn exists(&self, key: &str) -> y_sweet_core::store::Result<bool> {
+                Ok(self.data.contains_key(key))
+            }
+        }
+
+        async fn server_on(store: &HeldStore, checkpoint_freq: Duration) -> Server {
+            Server::new(
+                Some(Box::new(store.clone())),
+                checkpoint_freq,
+                None,
+                None,
+                CancellationToken::new(),
+                true,
+                None,
+                false,
+            )
+            .await
+            .unwrap()
+        }
+
+        /// Stops the server the way a shutdown does, final saves included.
+        async fn stop(server: &Server) {
+            server.cancellation_token.cancel();
+            server.shut_down(None).await;
+        }
+
+        async fn wait_until(done: impl Fn() -> bool, what: &str) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while !done() {
+                assert!(tokio::time::Instant::now() < deadline, "never {what}");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+
+        fn push_item(awareness: &Arc<RwLock<Awareness>>, item: &str) {
+            use yrs::{Array, Transact};
+            let guard = awareness.write().unwrap();
+            let list = guard.doc.get_or_insert_array("list");
+            let mut txn = guard.doc.transact_mut();
+            list.push_back(&mut txn, item);
+        }
+
+        fn items(awareness: &Arc<RwLock<Awareness>>) -> Vec<String> {
+            use yrs::{Array, Transact};
+            let guard = awareness.read().unwrap();
+            let list = guard.doc.get_or_insert_array("list");
+            let txn = guard.doc.transact();
+            list.iter(&txn).map(|v| v.to_string(&txn)).collect()
+        }
+
+        async fn saved_items(store: &HeldStore) -> Vec<String> {
+            let server = server_on(store, Duration::from_secs(60)).await;
+            let items = items(&server.get_or_create_doc("doc").await.unwrap().awareness());
+            stop(&server).await;
+            items
+        }
+
+        #[tokio::test]
+        async fn concurrent_requests_for_an_unloaded_doc_share_one_copy() {
+            let store = HeldStore::new(false, true);
+            let server = server_on(&store, Duration::from_secs(60)).await;
+
+            let requests = (0..8)
+                .map(|_| async { server.get_or_create_doc("doc").await.unwrap().awareness() });
+            let mut requests = Box::pin(futures::future::join_all(requests));
+            // Every request is now waiting, either on the store read or behind the one load.
+            assert!(futures::poll!(&mut requests).is_pending());
+            store.open_reads();
+            let copies = requests.await;
+
+            assert_eq!(
+                store.reads(),
+                1,
+                "the document was read from the store more than once"
+            );
+            assert!(copies.iter().all(|c| Arc::ptr_eq(c, &copies[0])));
+            stop(&server).await;
+        }
+
+        #[tokio::test]
+        async fn edits_through_concurrent_requests_are_all_saved() {
+            let store = HeldStore::new(false, true);
+            let server = server_on(&store, Duration::from_secs(60)).await;
+
+            let requests = (0..2)
+                .map(|_| async { server.get_or_create_doc("doc").await.unwrap().awareness() });
+            let mut requests = Box::pin(futures::future::join_all(requests));
+            assert!(futures::poll!(&mut requests).is_pending());
+            store.open_reads();
+            let copies = requests.await;
+
+            push_item(&copies[0], "first");
+            push_item(&copies[1], "second");
+            drop(copies);
+            stop(&server).await;
+
+            assert_eq!(saved_items(&store).await, vec!["first", "second"]);
+        }
+
+        #[tokio::test]
+        async fn reload_during_unload_waits_for_the_last_save() {
+            let store = HeldStore::new(true, false);
+            let server = server_on(&store, Duration::from_millis(20)).await;
+
+            push_item(
+                &server.get_or_create_doc("doc").await.unwrap().awareness(),
+                "before unload",
+            );
+            // The save of that edit is held in the store while GC retires the idle doc. Here
+            // GC drops a doc only once saved, so the doc is retired, not yet gone.
+            wait_until(|| is_retired(&server.docs, "doc"), "retired").await;
+
+            let (reloaded, ()) =
+                tokio::join!(async { server.live_doc("doc").await.unwrap().0 }, async {
+                    // A reload that does not wait for the last save has read the store by now.
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    store.open_writes();
+                });
+
+            assert_eq!(items(&reloaded), vec!["before unload"]);
+
+            push_item(&reloaded, "after reload");
+            drop(reloaded);
+            stop(&server).await;
+
+            assert_eq!(
+                saved_items(&store).await,
+                vec!["before unload", "after reload"]
+            );
+        }
+
+        #[tokio::test]
+        async fn doc_in_use_stays_loaded_and_unloads_once_released() {
+            let store = HeldStore::new(true, true);
+            let server = server_on(&store, Duration::from_millis(20)).await;
+
+            let socket = server.get_or_create_doc("doc").await.unwrap().awareness();
+            assert!(
+                server.loading.is_empty(),
+                "load entry kept after the load returned"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(server.docs.contains_key("doc"), "a doc in use was unloaded");
+
+            drop(socket);
+            wait_until(|| !server.docs.contains_key("doc"), "unloaded").await;
+            assert!(server.loading.is_empty(), "load entry kept after unload");
+
+            server.get_or_create_doc("doc").await.unwrap();
+            assert_eq!(store.reads(), 2);
+            stop(&server).await;
+        }
+
+        #[tokio::test]
+        async fn request_dropped_while_loading_leaves_no_entry_behind_and_its_load_is_reused() {
+            let store = HeldStore::new(false, true);
+            let server = server_on(&store, Duration::from_secs(60)).await;
+
+            {
+                let request = server.get_or_create_doc("doc");
+                tokio::pin!(request);
+                assert!(futures::poll!(&mut request).is_pending());
+                wait_until(|| store.reads() == 1, "read the store").await;
+                // The client goes away while the store read is still running.
+            }
+            // The load is not the request's: it carries on (see `Server::load_doc`).
+            assert!(server.loading.contains_key("doc"));
+
+            store.open_reads();
+            wait_until(|| server.loading.is_empty(), "removed the load entry").await;
+            server.get_or_create_doc("doc").await.unwrap();
+            assert_eq!(store.reads(), 1, "the abandoned load was not reused");
+            stop(&server).await;
+        }
+
+        /// Unloads an idle doc with a 2 s save interval and returns how long a request made
+        /// right after the unload takes to get the doc back. The first save is held until 1 s
+        /// before the unload (the second idle check, 4 s after loading), so the save loop's
+        /// throttle runs until 1 s after it. With `edit_while_throttled`, a second edit 0.2 s
+        /// after that save puts the save loop inside its throttle at the unload; without it,
+        /// the save loop is idle.
+        async fn reload_time_after_unload(edit_while_throttled: bool) -> Duration {
+            let store = HeldStore::new(true, false);
+            let server = server_on(&store, Duration::from_secs(2)).await;
+            let loaded = tokio::time::Instant::now();
+            push_item(
+                &server.get_or_create_doc("doc").await.unwrap().awareness(),
+                "first",
+            );
+
+            tokio::time::sleep_until(loaded + Duration::from_secs(3)).await;
+            store.open_writes();
+            if edit_while_throttled {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                push_item(
+                    &server.get_or_create_doc("doc").await.unwrap().awareness(),
+                    "second",
+                );
+            }
+
+            let wait_for_unload = async {
+                while server.docs.contains_key("doc") {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), wait_for_unload)
+                .await
+                .expect("never unloaded");
+            let start = tokio::time::Instant::now();
+            server.live_doc("doc").await.unwrap();
+            let elapsed = start.elapsed();
+            stop(&server).await;
+            elapsed
+        }
+
+        #[tokio::test]
+        async fn reload_right_after_unload_does_not_wait_for_the_save_interval() {
+            let (idle, throttled) = tokio::join!(
+                reload_time_after_unload(false),
+                reload_time_after_unload(true)
+            );
+            assert!(
+                idle < Duration::from_millis(500),
+                "save loop idle at unload: reload took {idle:?}"
+            );
+            assert!(
+                throttled < Duration::from_millis(500),
+                "save loop throttling at unload: reload took {throttled:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn request_for_doc_with_stuck_last_save_fails_after_the_wait_and_loads_once_saved() {
+            let store = HeldStore::new(true, false);
+            let mut server = server_on(&store, Duration::from_millis(20)).await;
+            server.doc_wait = Duration::from_millis(200);
+
+            push_item(
+                &server.get_or_create_doc("doc").await.unwrap().awareness(),
+                "before unload",
+            );
+            // The save of that edit is stuck in the store while GC retires the idle doc.
+            wait_until(|| is_retired(&server.docs, "doc"), "retired").await;
+
+            let failed = tokio::time::timeout(Duration::from_secs(10), async {
+                matches!(
+                    server.live_doc("doc").await,
+                    Err(AppError(StatusCode::SERVICE_UNAVAILABLE, _))
+                )
+            })
+            .await;
+            assert_eq!(failed, Ok(true), "the request did not fail after the wait");
+            assert_eq!(store.reads(), 1, "a copy was loaded before the last save");
+
+            // Other documents load as usual meanwhile.
+            server.live_doc("other").await.unwrap();
+
+            store.open_writes();
+            wait_until(|| !server.docs.contains_key("doc"), "dropped the saved doc").await;
+            let reloaded = server.live_doc("doc").await.unwrap().0;
+            assert_eq!(items(&reloaded), vec!["before unload"]);
+            drop(reloaded);
+            stop(&server).await;
+        }
+    }
 }
