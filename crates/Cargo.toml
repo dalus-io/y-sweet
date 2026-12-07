@@ -8,4 +8,9 @@ members = [
 
 exclude = [
     "y-sweet-worker",
+    "vendor",
 ]
+
+# yrs with insertion-ordered map entries, so JSON key order matches yjs.
+[patch.crates-io]
+yrs = { path = "vendor/yrs" }

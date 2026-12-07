@@ -6,7 +6,7 @@ use axum::{
         DefaultBodyLimit, Path, Query, Request, State, WebSocketUpgrade,
     },
     http::{
-        header::{HeaderMap, HeaderName},
+        header::{HeaderMap, HeaderName, CONTENT_TYPE},
         StatusCode,
     },
     middleware::{self, Next},
@@ -41,6 +41,7 @@ use y_sweet_core::{
     },
     auth::{Authenticator, ExpirationTimeEpochMillis, DEFAULT_EXPIRATION_SECONDS},
     doc_connection::{DocConnection, DOC_NAME},
+    doc_json,
     doc_sync::DocWithSyncKv,
     store::Store,
     sync::awareness::Awareness,
@@ -472,6 +473,8 @@ impl Server {
             .route("/doc/:doc_id/as-update", get(get_doc_as_update_deprecated))
             .route("/doc/:doc_id/update", post(update_doc_deprecated))
             .route("/d/:doc_id/as-update", get(get_doc_as_update))
+            .route("/doc/:doc_id/as-json", get(get_doc_as_json))
+            .route("/d/:doc_id/as-json", get(get_doc_as_json))
             .route("/d/:doc_id/update", post(update_doc))
             .route(
                 "/d/:doc_id/ws/:doc_id2",
@@ -576,6 +579,46 @@ async fn get_doc_as_update(
     let update = dwskv.as_update();
     tracing::debug!("update: {:?}", update);
     Ok(update.into_response())
+}
+
+/// The `storage` map as JSON, with `x-update-hash` naming the document state. 204 when there
+/// is no `storage` map or it cannot be written exactly as yjs reads it (the caller then reads
+/// as-update instead); 404 when the document does not exist.
+async fn get_doc_as_json(
+    State(server_state): State<Arc<Server>>,
+    Path(doc_id): Path<String>,
+    auth_header: Option<TypedHeader<headers::Authorization<headers::authorization::Bearer>>>,
+) -> Result<Response, AppError> {
+    let token = get_token_from_header(auth_header);
+    let _ = server_state.verify_doc_token(token.as_deref(), &doc_id)?;
+    if !server_state.doc_exists(&doc_id).await {
+        Err((StatusCode::NOT_FOUND, anyhow!("Doc {} not found", doc_id)))?;
+    }
+
+    // Encoding holds the document lock exactly as long as as-update does. Reading the live
+    // document instead would give keys in arrival order, which differs from a fresh decode.
+    let update = server_state
+        .get_or_create_doc(&doc_id)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
+        .as_update();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        let doc = doc_json::decode(&update);
+        let json = doc.as_ref().and_then(doc_json::storage_json);
+        let _ = tx.send(json.map(|body| (body, doc_json::update_hash(&update))));
+        // Freeing a large document takes a while; the response does not wait for it.
+        drop(doc);
+    });
+    let json = rx
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, anyhow!(e)))?;
+    let Some((body, hash)) = json else {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    };
+    let hash_header = (HeaderName::from_static("x-update-hash"), hash);
+    let headers = [(CONTENT_TYPE, "application/json".into()), hash_header];
+    Ok((headers, body).into_response())
 }
 
 async fn get_doc_as_update_deprecated(
@@ -1344,5 +1387,56 @@ mod test {
         let reloaded = server.get_or_create_doc("doc").await.unwrap().awareness();
         assert_eq!(items(&reloaded), vec!["before unload"]);
         stop(&server).await;
+    }
+
+    #[tokio::test]
+    async fn test_get_doc_as_json() {
+        use yrs::{Map, ReadTxn, Transact};
+        let auth = Authenticator::gen_key().unwrap();
+        let token = auth.server_token();
+        let bearer = || Some(TypedHeader(headers::Authorization::bearer(&token).unwrap()));
+        let server = Server::new(
+            None,
+            Duration::from_secs(60),
+            Some(auth),
+            None,
+            CancellationToken::new(),
+            true,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        let server = Arc::new(server);
+        let call = |id: &str, auth_header| {
+            get_doc_as_json(State(server.clone()), Path(id.to_string()), auth_header)
+        };
+        let status = |r: Result<Response, AppError>| r.map_or_else(|e| e.0, |r| r.status());
+        let doc_id = server.create_doc().await.unwrap();
+        for (id, auth_header, want) in [
+            (doc_id.as_str(), bearer(), StatusCode::NO_CONTENT),
+            ("missing", bearer(), StatusCode::NOT_FOUND),
+            (doc_id.as_str(), None, StatusCode::UNAUTHORIZED),
+        ] {
+            assert_eq!(status(call(id, auth_header).await), want);
+        }
+
+        let doc = yrs::Doc::new();
+        let map = doc.get_or_insert_map("storage");
+        map.insert(&mut doc.transact_mut(), "b", "x");
+        let update = doc
+            .transact()
+            .encode_state_as_update_v1(&Default::default());
+        let live = server.get_or_create_doc(&doc_id).await.unwrap();
+        live.apply_update(&update).unwrap();
+        drop(live);
+        let res = call(&doc_id, bearer()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()[CONTENT_TYPE], "application/json");
+        assert_eq!(res.headers()["x-update-hash"].len(), 64);
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], br#"{"b":"x"}"#);
     }
 }
