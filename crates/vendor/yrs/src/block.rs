@@ -610,6 +610,11 @@ impl ItemPtr {
                     }
                 }
             }
+            // yjs reads text held by a map entry or array per UTF-16 unit and parses JSON content.
+            let read_whole = this.parent_sub.is_some() || parent_ref.type_ref == TypeRef::Array;
+            if read_whole && matches!(this.content, ItemContent::String(_) | ItemContent::JSON(_)) {
+                DIFFERS_FROM_YJS.with(|differs| differs.set(true));
+            }
 
             // reconnect left/right
             if let Some(left) = this.left.as_deref_mut() {
@@ -1336,10 +1341,21 @@ impl Item {
                         _ => panic!("Defect: parent points to a block which is not a shared type"),
                     }
                 } else {
+                    if store.blocks.get_block(id).is_none() {
+                        DIFFERS_FROM_YJS.with(|differs| differs.set(true));
+                    }
                     TypePtr::Unknown
                 }
             }
         };
+        let lost = |id: &Option<ID>, found: &Option<ItemPtr>| id.is_some() && found.is_none();
+        if lost(&self.origin, &self.left) || lost(&self.right_origin, &self.right) {
+            let mut ids = self.origin.iter().chain(self.right_origin.iter());
+            let missing = ids.any(|id| store.blocks.get_block(id).is_none());
+            if missing || self.parent != TypePtr::Unknown {
+                DIFFERS_FROM_YJS.with(|differs| differs.set(true));
+            }
+        }
     }
 
     /// Returns a length of a block. For most situation it works like [Item::content_len] with a
@@ -1478,6 +1494,13 @@ impl Deref for SplittableString {
     fn deref(&self) -> &Self::Target {
         &self.content
     }
+}
+
+thread_local! {
+    /// Set where integrating an update departs from yjs: a string split inside a surrogate pair,
+    /// an origin or parent that is a missing block, an origin that is a collected block, and
+    /// text or JSON content in a map entry or array. Only ever set here; callers reset it.
+    pub static DIFFERS_FROM_YJS: std::cell::Cell<bool> = std::cell::Cell::new(false);
 }
 
 pub(crate) fn split_str(str: &str, offset: usize, kind: OffsetKind) -> (&str, &str) {
@@ -1846,6 +1869,9 @@ impl ItemContent {
             ItemContent::String(string) => {
                 // compute offset given in unicode code points into byte position
                 let (left, right) = split_str(&string, offset, encoding);
+                if encoding == OffsetKind::Utf16 && left.encode_utf16().count() != offset {
+                    DIFFERS_FROM_YJS.with(|differs| differs.set(true));
+                }
                 let left: SplittableString = left.into();
                 let right: SplittableString = right.into();
 
@@ -1914,7 +1940,7 @@ impl ItemContent {
                     item.gc(collector, true);
                 }
 
-                for (_, ptr) in b.map.drain() {
+                for (_, ptr) in b.map.drain(..) {
                     curr = Some(ptr);
                     while let Some(mut item) = curr {
                         curr = item.left.clone();

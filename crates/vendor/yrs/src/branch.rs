@@ -189,7 +189,7 @@ pub struct Branch {
     /// - [Map]: all of the map elements are based on this field. The value of each entry points
     ///   to the last modified value.
     /// - [XmlElement]: this field stores attributes assigned to a given XML node.
-    pub(crate) map: HashMap<Arc<str>, ItemPtr>,
+    pub(crate) map: indexmap::IndexMap<Arc<str>, ItemPtr>,
 
     /// Unique identifier of a current branch node. It can be contain either a named string - which
     /// means, this branch is a root-level complex data structure - or a block identifier. In latter
@@ -246,7 +246,7 @@ impl Branch {
     pub fn new(type_ref: TypeRef) -> Arc<Self> {
         Arc::new(Self {
             start: None,
-            map: HashMap::default(),
+            map: indexmap::IndexMap::default(),
             block_len: 0,
             content_len: 0,
             item: None,

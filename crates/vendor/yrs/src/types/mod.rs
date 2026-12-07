@@ -569,7 +569,7 @@ impl std::fmt::Display for Branch {
 
 #[derive(Debug)]
 pub(crate) struct Entries<'a, B, T> {
-    iter: std::collections::hash_map::Iter<'a, Arc<str>, ItemPtr>,
+    iter: indexmap::map::Iter<'a, Arc<str>, ItemPtr>,
     txn: B,
     _marker: PhantomData<T>,
 }
@@ -579,7 +579,7 @@ where
     B: Borrow<T>,
     T: ReadTxn,
 {
-    pub fn new(source: &'a HashMap<Arc<str>, ItemPtr>, txn: B) -> Self {
+    pub fn new(source: &'a indexmap::IndexMap<Arc<str>, ItemPtr>, txn: B) -> Self {
         Entries {
             iter: source.iter(),
             txn,
@@ -592,7 +592,7 @@ impl<'a, T: ReadTxn> Entries<'a, T, T>
 where
     T: Borrow<T> + ReadTxn,
 {
-    pub fn from(source: &'a HashMap<Arc<str>, ItemPtr>, txn: T) -> Self {
+    pub fn from(source: &'a indexmap::IndexMap<Arc<str>, ItemPtr>, txn: T) -> Self {
         Entries::new(source, txn)
     }
 }
@@ -601,7 +601,7 @@ impl<'a, T: ReadTxn> Entries<'a, &'a T, T>
 where
     T: Borrow<T> + ReadTxn,
 {
-    pub fn from_ref(source: &'a HashMap<Arc<str>, ItemPtr>, txn: &'a T) -> Self {
+    pub fn from_ref(source: &'a indexmap::IndexMap<Arc<str>, ItemPtr>, txn: &'a T) -> Self {
         Entries::new(source, txn)
     }
 }
