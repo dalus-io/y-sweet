@@ -120,6 +120,8 @@ npx y-sweet@latest serve /path/to/data
 
 If the directory starts with `s3://`, Y-Sweet will treat it as an S3-compatible bucket path. In this case, Y-Sweet will pick up your local AWS credentials from the environment. If you do not have AWS credentials set up, you can set them up with `aws configure`.
 
+To build the server from this repository, run `sh crates/patch-yrs.sh` once (it fetches yrs from crates.io and applies `crates/yrs.patch`), then `cargo build --release` in `crates/`. Cargo fails to find yrs until the script has run.
+
 ## Packages
 
 ### Server

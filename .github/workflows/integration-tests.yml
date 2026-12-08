@@ -27,6 +27,7 @@ jobs:
     - name: Test deps
       run: npm ci
       working-directory: tests
+    - run: apt-get update && apt-get install -y patch && sh crates/patch-yrs.sh
     - name: Run integration tests
       run: npm test
       working-directory: tests

@@ -27,5 +27,6 @@ jobs:
           cache-on-failure: "true"
           workspaces: |
             crates
+      - run: sh patch-yrs.sh
       - name: Run unit tests
         run: cargo test --verbose

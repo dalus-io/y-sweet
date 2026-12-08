@@ -1,0 +1,143 @@
+diff -ruN a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -46,6 +46,9 @@
+ version = "2"
+ features = ["js"]
+ 
++[dependencies.indexmap]
++version = "2"
++
+ [dependencies.serde]
+ version = "1.0"
+ features = [
+diff -ruN a/src/block.rs b/src/block.rs
+--- a/src/block.rs
++++ b/src/block.rs
+@@ -610,6 +610,11 @@
+                     }
+                 }
+             }
++            // yjs reads text held by a map entry or array per UTF-16 unit and parses JSON content.
++            let read_whole = this.parent_sub.is_some() || parent_ref.type_ref == TypeRef::Array;
++            if read_whole && matches!(this.content, ItemContent::String(_) | ItemContent::JSON(_)) {
++                DIFFERS_FROM_YJS.with(|differs| differs.set(true));
++            }
+ 
+             // reconnect left/right
+             if let Some(left) = this.left.as_deref_mut() {
+@@ -1336,10 +1341,21 @@
+                         _ => panic!("Defect: parent points to a block which is not a shared type"),
+                     }
+                 } else {
++                    if store.blocks.get_block(id).is_none() {
++                        DIFFERS_FROM_YJS.with(|differs| differs.set(true));
++                    }
+                     TypePtr::Unknown
+                 }
+             }
+         };
++        let lost = |id: &Option<ID>, found: &Option<ItemPtr>| id.is_some() && found.is_none();
++        if lost(&self.origin, &self.left) || lost(&self.right_origin, &self.right) {
++            let mut ids = self.origin.iter().chain(self.right_origin.iter());
++            let missing = ids.any(|id| store.blocks.get_block(id).is_none());
++            if missing || self.parent != TypePtr::Unknown {
++                DIFFERS_FROM_YJS.with(|differs| differs.set(true));
++            }
++        }
+     }
+ 
+     /// Returns a length of a block. For most situation it works like [Item::content_len] with a
+@@ -1480,6 +1496,13 @@
+     }
+ }
+ 
++thread_local! {
++    /// Set where integrating an update departs from yjs: a string split inside a surrogate pair,
++    /// an origin or parent that is a missing block, an origin that is a collected block, and
++    /// text or JSON content in a map entry or array. Only ever set here; callers reset it.
++    pub static DIFFERS_FROM_YJS: std::cell::Cell<bool> = std::cell::Cell::new(false);
++}
++
+ pub(crate) fn split_str(str: &str, offset: usize, kind: OffsetKind) -> (&str, &str) {
+     fn map_utf16_offset(str: &str, offset: u32) -> u32 {
+         let mut off = 0;
+@@ -1846,6 +1869,9 @@
+             ItemContent::String(string) => {
+                 // compute offset given in unicode code points into byte position
+                 let (left, right) = split_str(&string, offset, encoding);
++                if encoding == OffsetKind::Utf16 && left.encode_utf16().count() != offset {
++                    DIFFERS_FROM_YJS.with(|differs| differs.set(true));
++                }
+                 let left: SplittableString = left.into();
+                 let right: SplittableString = right.into();
+ 
+@@ -1914,7 +1940,7 @@
+                     item.gc(collector, true);
+                 }
+ 
+-                for (_, ptr) in b.map.drain() {
++                for (_, ptr) in b.map.drain(..) {
+                     curr = Some(ptr);
+                     while let Some(mut item) = curr {
+                         curr = item.left.clone();
+diff -ruN a/src/branch.rs b/src/branch.rs
+--- a/src/branch.rs
++++ b/src/branch.rs
+@@ -189,7 +189,7 @@
+     /// - [Map]: all of the map elements are based on this field. The value of each entry points
+     ///   to the last modified value.
+     /// - [XmlElement]: this field stores attributes assigned to a given XML node.
+-    pub(crate) map: HashMap<Arc<str>, ItemPtr>,
++    pub(crate) map: indexmap::IndexMap<Arc<str>, ItemPtr>,
+ 
+     /// Unique identifier of a current branch node. It can be contain either a named string - which
+     /// means, this branch is a root-level complex data structure - or a block identifier. In latter
+@@ -246,7 +246,7 @@
+     pub fn new(type_ref: TypeRef) -> Arc<Self> {
+         Arc::new(Self {
+             start: None,
+-            map: HashMap::default(),
++            map: indexmap::IndexMap::default(),
+             block_len: 0,
+             content_len: 0,
+             item: None,
+diff -ruN a/src/types/mod.rs b/src/types/mod.rs
+--- a/src/types/mod.rs
++++ b/src/types/mod.rs
+@@ -569,7 +569,7 @@
+ 
+ #[derive(Debug)]
+ pub(crate) struct Entries<'a, B, T> {
+-    iter: std::collections::hash_map::Iter<'a, Arc<str>, ItemPtr>,
++    iter: indexmap::map::Iter<'a, Arc<str>, ItemPtr>,
+     txn: B,
+     _marker: PhantomData<T>,
+ }
+@@ -579,7 +579,7 @@
+     B: Borrow<T>,
+     T: ReadTxn,
+ {
+-    pub fn new(source: &'a HashMap<Arc<str>, ItemPtr>, txn: B) -> Self {
++    pub fn new(source: &'a indexmap::IndexMap<Arc<str>, ItemPtr>, txn: B) -> Self {
+         Entries {
+             iter: source.iter(),
+             txn,
+@@ -592,7 +592,7 @@
+ where
+     T: Borrow<T> + ReadTxn,
+ {
+-    pub fn from(source: &'a HashMap<Arc<str>, ItemPtr>, txn: T) -> Self {
++    pub fn from(source: &'a indexmap::IndexMap<Arc<str>, ItemPtr>, txn: T) -> Self {
+         Entries::new(source, txn)
+     }
+ }
+@@ -601,7 +601,7 @@
+ where
+     T: Borrow<T> + ReadTxn,
+ {
+-    pub fn from_ref(source: &'a HashMap<Arc<str>, ItemPtr>, txn: &'a T) -> Self {
++    pub fn from_ref(source: &'a indexmap::IndexMap<Arc<str>, ItemPtr>, txn: &'a T) -> Self {
+         Entries::new(source, txn)
+     }
+ }
