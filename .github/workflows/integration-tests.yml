@@ -27,7 +27,9 @@ jobs:
     - name: Test deps
       run: npm ci
       working-directory: tests
-    - run: apt-get update && apt-get install -y patch && sh crates/patch-yrs.sh
+    # The runner image keeps NodeSource's retired node_18.x apt source, whose Release file is gone, so
+    # apt-get update fails on it. Node itself is already installed in the image.
+    - run: rm -f /etc/apt/sources.list.d/nodesource*.list && apt-get update && apt-get install -y patch && sh crates/patch-yrs.sh
     - name: Run integration tests
       run: npm test
       working-directory: tests
