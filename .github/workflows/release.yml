@@ -28,6 +28,7 @@ jobs:
         default: true
         override: true
 
+    - run: sh crates/patch-yrs.sh
     - name: Build for MacOS
       uses: actions-rs/cargo@v1
       with:
@@ -57,6 +58,7 @@ jobs:
         default: true
         override: true
 
+    - run: sh crates/patch-yrs.sh
     - name: Build for MacOS
       uses: actions-rs/cargo@v1
       with:
@@ -85,6 +87,7 @@ jobs:
     - name: Install musl-tools 
       run: sudo apt-get install -y musl-tools
 
+    - run: sh crates/patch-yrs.sh
     - name: Build for Linux
       uses: actions-rs/cargo@v1
       with:
@@ -115,6 +118,7 @@ jobs:
 
     - run: sudo apt-get install gcc-aarch64-linux-gnu
 
+    - run: sh crates/patch-yrs.sh
     - name: Build for Linux
       uses: actions-rs/cargo@v1
       env:
@@ -146,6 +150,7 @@ jobs:
     - name: Install mingw
       run: sudo apt-get install -y gcc-mingw-w64
 
+    - run: sh crates/patch-yrs.sh
     - name: Build for Windows
       uses: actions-rs/cargo@v1
       with:

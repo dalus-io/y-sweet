@@ -28,6 +28,7 @@ jobs:
           workspaces: |
             crates
             crates/y-sweet-worker
+      - run: sh patch-yrs.sh
       - name: Run unit tests
         run: cargo test --verbose
       # The worker is excluded from the workspace, so `cargo test` above never compiles it.

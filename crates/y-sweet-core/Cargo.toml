@@ -8,8 +8,10 @@ homepage = "https://y-sweet.dev"
 repository = "https://github.com/drifting-in-space/y-sweet"
 
 [features]
-default = ["sync"]
+default = ["sync", "storage-json"]
 sync = ["yrs/sync"]
+# The as-json route; needs yrs with insertion-ordered maps.
+storage-json = []
 single-threaded = []
 
 [dependencies]

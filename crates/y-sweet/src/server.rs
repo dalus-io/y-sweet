@@ -8,7 +8,7 @@ use axum::{
         DefaultBodyLimit, Path, Query, Request, State, WebSocketUpgrade,
     },
     http::{
-        header::{HeaderMap, HeaderName},
+        header::{HeaderMap, HeaderName, CONTENT_TYPE, ETAG, IF_NONE_MATCH},
         StatusCode,
     },
     middleware::{self, Next},
@@ -49,7 +49,8 @@ use y_sweet_core::{
         Actor, Authenticator, DocAccess, ExpirationTimeEpochMillis, DEFAULT_EXPIRATION_SECONDS,
     },
     doc_connection::{DocConnection, DOC_NAME},
-    doc_sync::{apply_update_to, is_live, state_as_update, DocWithSyncKv},
+    doc_json,
+    doc_sync::{apply_update_to, is_live, state_as_update, DocWithSyncKv, StorageJson},
     store::Store,
     sync::awareness::Awareness,
     sync_kv::SyncKv,
@@ -254,8 +255,62 @@ impl std::fmt::Display for AppError {
     }
 }
 
+/// A JSON build of an update this large waits for the build limit. Smaller ones build at once:
+/// the limit bounds the memory of large builds, and a small read must not queue behind them.
+const SMALL_JSON_BUILD: usize = 1 << 20;
+
+/// A request's place in a per-document lock (see [Server::storage_json]). The lock table has an
+/// entry for a document only while someone holds or waits on its lock; dropping this releases
+/// the lock and removes the entry if nobody else holds or waits on it.
+struct DocLock {
+    doc_locks: Arc<DashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    doc_id: String,
+    lock: Option<Arc<tokio::sync::Mutex<()>>>,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl DocLock {
+    fn new(doc_locks: &Arc<DashMap<String, Arc<tokio::sync::Mutex<()>>>>, doc_id: &str) -> Self {
+        let lock = doc_locks.entry(doc_id.to_string()).or_default().clone();
+        Self {
+            doc_locks: doc_locks.clone(),
+            doc_id: doc_id.to_string(),
+            lock: Some(lock),
+            guard: None,
+        }
+    }
+
+    /// Waits for the lock. No table guard is held meanwhile, only this `DocLock`'s own clone.
+    async fn lock(&mut self) {
+        if let Some(lock) = &self.lock {
+            self.guard = Some(lock.clone().lock_owned().await);
+        }
+    }
+}
+
+impl Drop for DocLock {
+    fn drop(&mut self) {
+        self.guard = None;
+        // Everyone drops their clone while holding the table entry, so whoever leaves last sees
+        // only the table's clone and its own, and removes the entry.
+        let lock = self.lock.take();
+        if let Entry::Occupied(entry) = self.doc_locks.entry(self.doc_id.clone()) {
+            let last = Arc::strong_count(entry.get()) == 2;
+            drop(lock);
+            if last {
+                entry.remove();
+            }
+        }
+    }
+}
+
 pub struct Server {
     docs: Arc<DashMap<String, DocWithSyncKv>>,
+    /// One lock per document id, held while a JSON build of that document runs.
+    json_build_locks: Arc<DashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Large JSON builds that may decode at once (`Y_SWEET_JSON_BUILDS`, 1 to 64, default 2),
+    /// each holding a second copy of its document in memory.
+    json_builds: Arc<tokio::sync::Semaphore>,
     doc_worker_tracker: TaskTracker,
     store: Option<Arc<Box<dyn Store>>>,
     checkpoint_freq: Duration,
@@ -403,10 +458,16 @@ impl Server {
         max_body_size: Option<usize>,
         skip_gc: bool,
     ) -> Result<Self> {
+        let json_builds = std::env::var("Y_SWEET_JSON_BUILDS").ok();
+        let json_builds = json_builds.and_then(|v| v.parse().ok()).filter(|&n| n > 0);
+        let json_builds = json_builds.map_or(2, |n: usize| n.min(64));
+        tracing::info!("JSON builds limited to {json_builds} at once");
         Ok(Self {
             docs: Arc::new(DashMap::new()),
             doc_worker_tracker: TaskTracker::new(),
             store: store.map(Arc::new),
+            json_build_locks: Arc::new(DashMap::new()),
+            json_builds: Arc::new(tokio::sync::Semaphore::new(json_builds)),
             checkpoint_freq,
             authenticator,
             url_prefix,
@@ -500,6 +561,62 @@ impl Server {
             .spawn(dispatcher.instrument(span!(Level::INFO, "update_webhook")));
         self.on_update = Some(on_update);
         Ok(())
+    }
+
+    /// The JSON of the document as it is now: the kept build when it is for the current version,
+    /// otherwise a new one. Builds of one document run one at a time, so requests that arrive
+    /// together for the same version build it once.
+    async fn storage_json(&self, doc_id: &str) -> Result<Arc<StorageJson>> {
+        if let Some(built) = self.get_or_create_doc(doc_id).await?.kept_storage_json() {
+            return Ok(built);
+        }
+        let mut lock = DocLock::new(&self.json_build_locks, doc_id);
+        lock.lock().await;
+        let mut permit = None;
+        let (slot, update, version) = loop {
+            // Checked again after each wait: a build this one waited for may be of the same
+            // version. Encoding holds the document lock exactly as long as as-update does. Reading
+            // the live document would give keys in arrival order, unlike a fresh decode.
+            let (slot, update, version) = {
+                let doc = self.get_or_create_doc(doc_id).await?;
+                if let Some(built) = doc.kept_storage_json() {
+                    return Ok(built);
+                }
+                let (update, version) = doc.as_update_with_version();
+                (doc.storage_json(), update, version)
+            };
+            if update.len() >= SMALL_JSON_BUILD && permit.is_none() {
+                permit = self.json_builds.clone().try_acquire_owned().ok();
+                if permit.is_none() {
+                    // Waiting holds no copy of the document; it is encoded again afterwards.
+                    drop(update);
+                    permit = Some(self.json_builds.clone().acquire_owned().await?);
+                    continue;
+                }
+            }
+            break (slot, update, version);
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            let update_hash = doc_json::update_hash(&update);
+            let doc = doc_json::decode(&update);
+            let body = doc
+                .as_ref()
+                .and_then(doc_json::storage_json)
+                .map(Bytes::from);
+            let built = Arc::new(StorageJson {
+                version,
+                update_hash,
+                body,
+            });
+            // Kept before it is sent, so the next read can use it even if this request went away.
+            *slot.lock().unwrap() = Some(built.clone());
+            let _ = tx.send(built);
+            // Freeing a large document takes a while; the response does not wait for it, but
+            // the next build does.
+            drop((doc, permit));
+        });
+        Ok(rx.await?)
     }
 
     pub async fn doc_exists(&self, doc_id: &str) -> bool {
@@ -966,6 +1083,8 @@ impl Server {
             .route("/doc/:doc_id/as-update", get(get_doc_as_update_deprecated))
             .route("/doc/:doc_id/update", post(update_doc_deprecated))
             .route("/d/:doc_id/as-update", get(get_doc_as_update))
+            .route("/doc/:doc_id/as-json", get(get_doc_as_json))
+            .route("/d/:doc_id/as-json", get(get_doc_as_json))
             .route("/d/:doc_id/update", post(update_doc))
             .route(
                 "/d/:doc_id/ws/:doc_id2",
@@ -1307,6 +1426,51 @@ async fn get_doc_as_update(
     // The size only: doc content is never logged.
     tracing::debug!(doc_id = %doc_id, bytes = update.len(), "serving doc as update");
     Ok(update.into_response())
+}
+
+/// The `storage` map as JSON. `x-update-hash` and `ETag` carry the SHA-256 of the update it was
+/// built from, and a request whose `If-None-Match` names that hash gets 304 without a body. 204
+/// when there is no `storage` map or it cannot be written exactly as yjs reads it (the caller then
+/// reads as-update instead); 404 when the document does not exist.
+async fn get_doc_as_json(
+    State(server_state): State<Arc<Server>>,
+    Path(doc_id): Path<String>,
+    auth_header: Option<TypedHeader<headers::Authorization<headers::authorization::Bearer>>>,
+    request_headers: HeaderMap,
+) -> Result<Response, AppError> {
+    // All authorization types allow reading the document, as with as-update.
+    let token = get_token_from_header(auth_header);
+    let access = server_state
+        .verify_doc_token(token.as_deref(), &doc_id)
+        .await?;
+    if !server_state.doc_exists(&doc_id).await {
+        Err((StatusCode::NOT_FOUND, anyhow!("Doc {} not found", doc_id)))?;
+    }
+
+    let built = server_state
+        .storage_json(&doc_id)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    // The doc may have taken a while to load and build. The token is checked again before
+    // anything of the doc is answered, and held until the response is made, as as-update does
+    // (see [StillGranted]): a user suspended or a token expired meanwhile gets nothing.
+    let _granted = access.still_granted().await?;
+    let Some(body) = &built.body else {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    };
+    let hash = built.update_hash.clone();
+    let headers = [
+        (ETAG, format!("\"{hash}\"")),
+        (HeaderName::from_static("x-update-hash"), hash),
+    ];
+    let known = request_headers
+        .get(IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok());
+    if known.map(|v| v.trim().trim_matches('"')) == Some(built.update_hash.as_str()) {
+        return Ok((StatusCode::NOT_MODIFIED, headers).into_response());
+    }
+    let content_type = [(CONTENT_TYPE, "application/json")];
+    Ok((headers, content_type, body.clone()).into_response())
 }
 
 async fn get_doc_as_update_deprecated(
@@ -4637,6 +4801,8 @@ mod test {
         events: Events,
         docs: Arc<DashMap<String, DocWithSyncKv>>,
         user_access: Arc<UserAccess>,
+        /// The server's limit on large JSON builds, so a test can hold a build back.
+        json_builds: Arc<tokio::sync::Semaphore>,
         token: CancellationToken,
         task: tokio::task::JoinHandle<Result<()>>,
         http: reqwest::Client,
@@ -4684,6 +4850,7 @@ mod test {
             server.load_doc(DOC_ID).await.unwrap();
             let docs = server.docs.clone();
             let user_access = server.user_access.clone();
+            let json_builds = server.json_builds.clone();
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let task = tokio::spawn(server.serve(listener, false));
@@ -4694,6 +4861,7 @@ mod test {
                 events,
                 docs,
                 user_access,
+                json_builds,
                 token,
                 task,
                 http: reqwest::Client::new(),
@@ -5541,7 +5709,7 @@ mod test {
         /// In-memory store whose reads and writes can be held back, so a test can fix the
         /// order in which loads, saves and unloads meet.
         #[derive(Clone)]
-        struct HeldStore {
+        pub(super) struct HeldStore {
             data: Arc<DashMap<String, Vec<u8>>>,
             reads: Arc<std::sync::atomic::AtomicUsize>,
             read_gate: Arc<tokio::sync::Semaphore>,
@@ -5549,7 +5717,7 @@ mod test {
         }
 
         impl HeldStore {
-            fn new(reads_open: bool, writes_open: bool) -> Self {
+            pub(super) fn new(reads_open: bool, writes_open: bool) -> Self {
                 let gate = |open: bool| {
                     Arc::new(tokio::sync::Semaphore::new(if open {
                         tokio::sync::Semaphore::MAX_PERMITS
@@ -5607,7 +5775,7 @@ mod test {
             }
         }
 
-        async fn server_on(store: &HeldStore, checkpoint_freq: Duration) -> Server {
+        pub(super) async fn server_on(store: &HeldStore, checkpoint_freq: Duration) -> Server {
             Server::new(
                 Some(Box::new(store.clone())),
                 checkpoint_freq,
@@ -5865,6 +6033,250 @@ mod test {
             assert_eq!(items(&reloaded), vec!["before unload"]);
             drop(reloaded);
             stop(&server).await;
+        }
+    }
+
+    /// The tests main added with "Serve a document's storage map as JSON, kept per version"
+    /// (dalus-io/y-sweet#6), with this branch's store helpers and `apply_update` signature.
+    mod storage_json {
+        use super::one_copy_per_doc::{server_on, HeldStore};
+        use super::*;
+
+        fn edit(client: &yrs::Doc, key: &str, value: &str) -> Vec<u8> {
+            use yrs::{Map, ReadTxn, Transact};
+            let before = client.transact().state_vector();
+            let storage = client.get_or_insert_map("storage");
+            storage.insert(&mut client.transact_mut(), key, value);
+            client.transact().encode_state_as_update_v1(&before)
+        }
+
+        fn apply(server: &Server, id: &str, update: &[u8]) {
+            server
+                .docs
+                .get(id)
+                .unwrap()
+                .apply_update(update, None)
+                .unwrap();
+        }
+
+        /// Status, `x-update-hash` and body of as-json, sending `known` as `If-None-Match`.
+        async fn as_json(
+            server: &Arc<Server>,
+            token: Option<&str>,
+            id: &str,
+            known: &str,
+        ) -> (StatusCode, String, String) {
+            let auth = token.map(|t| TypedHeader(headers::Authorization::bearer(t).unwrap()));
+            let known =
+                HeaderMap::from_iter([(IF_NONE_MATCH, format!("\"{known}\"").parse().unwrap())]);
+            let res = get_doc_as_json(State(server.clone()), Path(id.into()), auth, known);
+            let res = res.await.unwrap_or_else(|e| e.0.into_response());
+            let hash = res.headers().get("x-update-hash");
+            let hash = hash.map_or("", |h| h.to_str().unwrap()).to_string();
+            let ok = res.status() == StatusCode::OK;
+            assert!(!ok || res.headers()[CONTENT_TYPE] == "application/json");
+            let (status, body) = (res.status(), axum::body::to_bytes(res.into_body(), 1 << 20));
+            let body = String::from_utf8(body.await.unwrap().to_vec()).unwrap();
+            (status, hash, body)
+        }
+
+        #[tokio::test]
+        async fn test_get_doc_as_json() {
+            let mut server = server_on(&HeldStore::new(true, true), Duration::from_secs(60)).await;
+            let auth = Authenticator::gen_key().unwrap();
+            let token = auth.server_token();
+            server.authenticator = Some(auth);
+            let (server, token) = (Arc::new(server), Some(token.as_str()));
+            let id = server.create_doc().await.unwrap();
+            let empty = as_json(&server, token, &id, "").await.0;
+            let missing = as_json(&server, token, "missing", "").await.0;
+            let no_token = as_json(&server, None, &id, "").await.0;
+            let statuses = [
+                StatusCode::NO_CONTENT,
+                StatusCode::NOT_FOUND,
+                StatusCode::UNAUTHORIZED,
+            ];
+            assert_eq!([empty, missing, no_token], statuses);
+            apply(&server, &id, &edit(&yrs::Doc::new(), "b", "x"));
+            let (status, hash, body) = as_json(&server, token, &id, "").await;
+            assert_eq!((status, hash.len()), (StatusCode::OK, 64));
+            assert_eq!(body, r#"{"b":"x"}"#);
+            let not_modified = (StatusCode::NOT_MODIFIED, hash.clone(), String::new());
+            assert_eq!(as_json(&server, token, &id, &hash).await, not_modified);
+        }
+
+        #[tokio::test]
+        async fn json_is_kept_until_the_doc_changes() {
+            use yrs::{updates::decoder::Decode, Transact, Update};
+            let server = server_on(&HeldStore::new(true, true), Duration::from_secs(60)).await;
+            let id = server.create_doc().await.unwrap();
+            let (one, two) = (yrs::Doc::with_client_id(1), yrs::Doc::with_client_id(2));
+            let first = edit(&one, "a", "x");
+            apply(&server, &id, &first);
+            let (built, again) = tokio::join!(server.storage_json(&id), server.storage_json(&id));
+            let built = built.unwrap();
+            assert!(Arc::ptr_eq(&built, &again.unwrap()), "built twice");
+            // Client 2 writes twice; only its second write reaches the server, which holds it back
+            // until the first arrives.
+            two.transact_mut()
+                .apply_update(Update::decode_v1(&first).unwrap());
+            let missing = edit(&two, "b", "x");
+            apply(&server, &id, &edit(&two, "c", "x"));
+            let kept = server.storage_json(&id).await.unwrap();
+            assert!(Arc::ptr_eq(&built, &kept), "rebuilt for a held-back update");
+            apply(&server, &id, &missing);
+            let slot = server.docs.get(&id).unwrap().storage_json();
+            assert!(slot.lock().unwrap().is_none(), "kept after a write");
+            let now = server.storage_json(&id).await.unwrap();
+            // A fresh yjs decode integrates higher client ids first.
+            let body_now = &br#"{"b":"x","c":"x","a":"x"}"#[..];
+            assert_eq!(now.body.as_deref(), Some(body_now));
+            assert_ne!(now.update_hash, built.update_hash);
+        }
+
+        #[tokio::test]
+        async fn large_json_builds_wait_for_the_build_limit() {
+            let server =
+                Arc::new(server_on(&HeldStore::new(true, true), Duration::from_secs(60)).await);
+            let (builds, mut reads, mut ids) = (server.json_builds.clone(), Vec::new(), Vec::new());
+            let (permits, large) = (builds.available_permits(), "x".repeat(SMALL_JSON_BUILD));
+            let held = builds.clone().acquire_many_owned(permits as u32).await;
+            for _ in 0..8 {
+                let (s, id) = (server.clone(), server.create_doc().await.unwrap());
+                apply(&server, &id, &edit(&yrs::Doc::new(), "a", &large));
+                ids.push(id.clone());
+                reads.push(tokio::spawn(async move { s.storage_json(&id).await }));
+            }
+            let small = server.create_doc().await.unwrap(); // no storage map yet
+            let small = tokio::time::timeout(Duration::from_secs(10), server.storage_json(&small));
+            assert!(small.await.expect("waited").unwrap().body.is_none());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(reads.iter().all(|r| !r.is_finished()), "over the limit");
+            // A waiting build encodes the document once it has a permit, so it has this write.
+            apply(&server, &ids[0], &edit(&yrs::Doc::new(), "b", "x"));
+            drop(held);
+            for (i, read) in reads.into_iter().enumerate() {
+                let body = read.await.unwrap().unwrap().body.clone().unwrap();
+                let has_write = body.windows(7).any(|w| w == br#""b":"x""#);
+                assert_eq!(has_write, i == 0, "read {i}");
+            }
+            assert_eq!(builds.available_permits(), permits);
+        }
+
+        #[tokio::test]
+        async fn a_build_is_kept_when_its_request_goes_away() {
+            let server =
+                Arc::new(server_on(&HeldStore::new(true, true), Duration::from_secs(60)).await);
+            let id = server.create_doc().await.unwrap();
+            let large = "x".repeat(SMALL_JSON_BUILD);
+            apply(&server, &id, &edit(&yrs::Doc::new(), "a", &large));
+            let permits = server.json_builds.available_permits();
+            let (s, id2) = (server.clone(), id.clone());
+            let read = tokio::spawn(async move { s.storage_json(&id2).await });
+            while server.json_builds.available_permits() == permits {
+                tokio::task::yield_now().await;
+            }
+            read.abort(); // mid-build
+            while server.json_builds.available_permits() < permits {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(server.docs.get(&id).unwrap().kept_storage_json().is_some());
+        }
+
+        /// `GET /d/:doc_id/as-json` on a deployed server: the status and the body.
+        async fn read_json(deployed: &Deployed, token: &str) -> (u16, String) {
+            let response = deployed
+                .http
+                .get(format!("http://{}/d/{DOC_ID}/as-json", deployed.addr))
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap();
+            let status = response.status().as_u16();
+            (status, response.text().await.unwrap())
+        }
+
+        /// as-json on this branch's server: an attributed write shows in the JSON and is
+        /// delivered to the webhook once, reading the JSON delivers nothing, any later write
+        /// replaces the kept build, and the JSON is refused to a user once suspended, as
+        /// as-update is.
+        #[tokio::test]
+        async fn as_json_with_attributed_writes_the_webhook_and_suspension() {
+            let deployed = Deployed::start(Switches {
+                suspension: true,
+                attribution: true,
+                ..Default::default()
+            })
+            .await;
+            let alice = deployed
+                .mint(json!({ "userId": "alice", "writer": "ui" }))
+                .await
+                .unwrap();
+            let root = deployed.root();
+
+            let client = yrs::Doc::with_client_id(1);
+            assert_eq!(deployed.update(&alice, edit(&client, "a", "x")).await, 200);
+            let expected_actor = Some(Actor {
+                user_id: Some("alice".to_string()),
+                writer: Some("ui".to_string()),
+            });
+            assert_eq!(
+                read_json(&deployed, &alice).await,
+                (200, r#"{"a":"x"}"#.into())
+            );
+            assert_eq!(
+                read_json(&deployed, &alice).await,
+                (200, r#"{"a":"x"}"#.into())
+            );
+            {
+                let events = deployed.events.lock().unwrap();
+                assert_eq!(events.len(), 1, "reading the JSON delivered an update");
+                assert_eq!(events[0].actor, expected_actor);
+            }
+
+            // A later write, unattributed, replaces the kept build.
+            assert_eq!(deployed.update(&root, edit(&client, "b", "y")).await, 200);
+            let now = (200, r#"{"a":"x","b":"y"}"#.into());
+            assert_eq!(read_json(&deployed, &alice).await, now);
+            assert_eq!(deployed.events.lock().unwrap().len(), 2);
+
+            // Suspended: alice's token reads nothing, the server token still does.
+            assert_eq!(deployed.suspend("alice", true, &root).await, 204);
+            assert_eq!(read_json(&deployed, &alice).await.0, 401);
+            assert_eq!(deployed.read(&alice).await, 401);
+            assert_eq!(read_json(&deployed, &root).await, now);
+            deployed.stop().await;
+        }
+
+        /// A user suspended while a JSON build of theirs waits or runs gets nothing of it: the
+        /// token is checked again once the build is done, as as-update checks it once the doc
+        /// is loaded.
+        #[tokio::test]
+        async fn as_json_refuses_a_user_suspended_during_the_build() {
+            let deployed = Deployed::start(Switches {
+                suspension: true,
+                attribution: true,
+                ..Default::default()
+            })
+            .await;
+            let alice = deployed.mint(json!({ "userId": "alice" })).await.unwrap();
+            let root = deployed.root();
+            let large = "x".repeat(SMALL_JSON_BUILD);
+            let write = edit(&yrs::Doc::with_client_id(1), "a", &large);
+            assert_eq!(deployed.update(&root, write).await, 200);
+
+            let builds = deployed.json_builds.clone();
+            let held = builds.available_permits() as u32;
+            let held = builds.acquire_many_owned(held).await.unwrap();
+            let suspend_meanwhile = async {
+                // The read is past its first token check and waits for the build limit.
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                assert_eq!(deployed.suspend("alice", true, &root).await, 204);
+                drop(held);
+            };
+            let (read, ()) = tokio::join!(read_json(&deployed, &alice), suspend_meanwhile);
+            assert_eq!(read.0, 401);
+            deployed.stop().await;
         }
     }
 }
