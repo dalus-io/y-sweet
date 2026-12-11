@@ -114,6 +114,10 @@ impl ShutdownBudgets {
 /// dropped and loading it again. Giving up does not stop the load.
 pub const DEFAULT_DOC_WAIT: Duration = Duration::from_secs(15);
 
+/// How many times [Server::get_or_create_doc] loads a doc that is gone again by the time it
+/// looks (GC dropped it). Bounds the lookup, which some callers make with no time limit.
+const DOC_LOOKUP_ATTEMPTS: usize = 3;
+
 /// A load of a doc that is under way. It runs in a task of its own; everyone who wants the doc
 /// meanwhile waits on a clone of this, and gets the load's result (the error as text, so that
 /// it can be shared).
@@ -1044,18 +1048,23 @@ impl Server {
 
     /// The doc, loading it if it is not in memory. One lookup decides: a doc GC drops after
     /// it is found is still handed over (the entry is held), and one dropped right after a
-    /// load is loaded again rather than reported missing.
+    /// load is loaded again, up to [DOC_LOOKUP_ATTEMPTS] loads, before it is reported missing.
     pub async fn get_or_create_doc(
         &self,
         doc_id: &str,
     ) -> Result<MappedRef<String, DocWithSyncKv, DocWithSyncKv>> {
-        loop {
+        for _ in 0..DOC_LOOKUP_ATTEMPTS {
             if let Some(doc) = self.docs.get(doc_id) {
                 return Ok(doc.map(|d| d));
             }
             tracing::info!(doc_id=?doc_id, "Loading doc");
             self.load_doc(doc_id).await?;
         }
+        Ok(self
+            .docs
+            .get(doc_id)
+            .ok_or_else(|| anyhow!("Failed to get-or-create doc"))?
+            .map(|d| d))
     }
 
     pub fn check_auth(
@@ -6284,31 +6293,47 @@ mod test {
             deployed.stop().await;
         }
 
-        /// A doc dropped from memory (as GC drops one) while it is being looked up is loaded
+        /// A doc dropped from memory (as GC drops one) by the time its load finishes is loaded
         /// again, not reported missing: as-json and as-update read through this.
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[tokio::test]
         async fn a_doc_dropped_during_lookup_is_loaded_again() {
+            use futures::FutureExt;
             let token = CancellationToken::new();
-            let server = Arc::new(server_with_store(&TestStore::default(), &token).await);
-            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let dropper = tokio::spawn({
-                let (docs, stop) = (server.docs.clone(), stop.clone());
+            let server = server_with_store(&TestStore::default(), &token).await;
+            server.docs.remove(DOC_ID);
+            // A load under way that finishes without the doc, as if GC dropped it straight
+            // after; the next load is a real one.
+            let load: SharedLoad = {
+                let loading = server.loading.clone();
                 async move {
-                    while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-                        docs.remove(DOC_ID);
-                        tokio::task::yield_now().await;
-                    }
+                    loading.remove(DOC_ID);
+                    Ok(())
                 }
+                .boxed()
+                .shared()
+            };
+            server.loading.insert(DOC_ID.to_string(), load);
+            let found = server.get_or_create_doc(DOC_ID).await.map(|_| ());
+            assert!(found.is_ok(), "{found:?}");
+        }
+
+        /// A doc that is gone again every time its load finishes is reported missing after
+        /// [DOC_LOOKUP_ATTEMPTS] loads, rather than looked for without end.
+        #[tokio::test]
+        async fn a_doc_gone_after_every_load_gives_up() {
+            use futures::FutureExt;
+            let token = CancellationToken::new();
+            let server = server_with_store(&TestStore::default(), &token).await;
+            server.docs.remove(DOC_ID);
+            // A load under way that finishes without the doc: every lookup joins it.
+            let load: SharedLoad = async { Ok(()) }.boxed().shared();
+            server.loading.insert(DOC_ID.to_string(), load);
+            let found = tokio::time::timeout(Duration::from_secs(5), async {
+                server.get_or_create_doc(DOC_ID).await.map(|_| ())
             });
-            let mut failed = 0;
-            for _ in 0..5_000 {
-                if server.get_or_create_doc(DOC_ID).await.is_err() {
-                    failed += 1;
-                }
-            }
-            stop.store(true, std::sync::atomic::Ordering::SeqCst);
-            dropper.await.unwrap();
-            assert_eq!(failed, 0, "lookups that found the doc gone");
+            let error = found.await.expect("looked for the doc without end");
+            let error = error.expect_err("the doc is not there");
+            assert_eq!(error.to_string(), "Failed to get-or-create doc");
         }
 
         /// A large build that waited for the build limit fetches its doc again; if the doc was
