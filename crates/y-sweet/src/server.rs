@@ -563,11 +563,28 @@ impl Server {
         Ok(())
     }
 
+    /// The doc for a JSON build, loading it if needed, within [Server::doc_wait] (`503` after).
+    /// A load given up on carries on (see [Server::load_doc]).
+    async fn doc_for_json(
+        &self,
+        doc_id: &str,
+    ) -> Result<MappedRef<'_, String, DocWithSyncKv, DocWithSyncKv>, AppError> {
+        match tokio::time::timeout(self.doc_wait, self.get_or_create_doc(doc_id)).await {
+            Ok(Ok(doc)) => Ok(doc),
+            Ok(Err(e)) => Err(AppError(StatusCode::INTERNAL_SERVER_ERROR, e)),
+            Err(_) => Err(AppError(
+                StatusCode::SERVICE_UNAVAILABLE,
+                anyhow!("The doc is not available yet; try again."),
+            )),
+        }
+    }
+
     /// The JSON of the document as it is now: the kept build when it is for the current version,
     /// otherwise a new one. Builds of one document run one at a time, so requests that arrive
     /// together for the same version build it once.
-    async fn storage_json(&self, doc_id: &str) -> Result<Arc<StorageJson>> {
-        if let Some(built) = self.get_or_create_doc(doc_id).await?.kept_storage_json() {
+    async fn storage_json(&self, doc_id: &str) -> Result<Arc<StorageJson>, AppError> {
+        let internal = |e: anyhow::Error| AppError(StatusCode::INTERNAL_SERVER_ERROR, e);
+        if let Some(built) = self.doc_for_json(doc_id).await?.kept_storage_json() {
             return Ok(built);
         }
         let mut lock = DocLock::new(&self.json_build_locks, doc_id);
@@ -578,7 +595,9 @@ impl Server {
             // version. Encoding holds the document lock exactly as long as as-update does. Reading
             // the live document would give keys in arrival order, unlike a fresh decode.
             let (slot, update, version) = {
-                let doc = self.get_or_create_doc(doc_id).await?;
+                // Bounded: after a wait for the build limit this holds a permit, and a doc that
+                // was dropped meanwhile may take as long as the store to load again.
+                let doc = self.doc_for_json(doc_id).await?;
                 if let Some(built) = doc.kept_storage_json() {
                     return Ok(built);
                 }
@@ -590,7 +609,8 @@ impl Server {
                 if permit.is_none() {
                     // Waiting holds no copy of the document; it is encoded again afterwards.
                     drop(update);
-                    permit = Some(self.json_builds.clone().acquire_owned().await?);
+                    let acquired = self.json_builds.clone().acquire_owned().await;
+                    permit = Some(acquired.map_err(|e| internal(e.into()))?);
                     continue;
                 }
             }
@@ -616,7 +636,7 @@ impl Server {
             // the next build does.
             drop((doc, permit));
         });
-        Ok(rx.await?)
+        rx.await.map_err(|e| internal(e.into()))
     }
 
     pub async fn doc_exists(&self, doc_id: &str) -> bool {
@@ -1022,20 +1042,20 @@ impl Server {
         }
     }
 
+    /// The doc, loading it if it is not in memory. One lookup decides: a doc GC drops after
+    /// it is found is still handed over (the entry is held), and one dropped right after a
+    /// load is loaded again rather than reported missing.
     pub async fn get_or_create_doc(
         &self,
         doc_id: &str,
     ) -> Result<MappedRef<String, DocWithSyncKv, DocWithSyncKv>> {
-        if !self.docs.contains_key(doc_id) {
+        loop {
+            if let Some(doc) = self.docs.get(doc_id) {
+                return Ok(doc.map(|d| d));
+            }
             tracing::info!(doc_id=?doc_id, "Loading doc");
             self.load_doc(doc_id).await?;
         }
-
-        Ok(self
-            .docs
-            .get(doc_id)
-            .ok_or_else(|| anyhow!("Failed to get-or-create doc"))?
-            .map(|d| d))
     }
 
     pub fn check_auth(
@@ -1447,10 +1467,7 @@ async fn get_doc_as_json(
         Err((StatusCode::NOT_FOUND, anyhow!("Doc {} not found", doc_id)))?;
     }
 
-    let built = server_state
-        .storage_json(&doc_id)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let built = server_state.storage_json(&doc_id).await?;
     // The doc may have taken a while to load and build. The token is checked again before
     // anything of the doc is answered, and held until the response is made, as as-update does
     // (see [StillGranted]): a user suspended or a token expired meanwhile gets nothing.
@@ -4803,6 +4820,9 @@ mod test {
         user_access: Arc<UserAccess>,
         /// The server's limit on large JSON builds, so a test can hold a build back.
         json_builds: Arc<tokio::sync::Semaphore>,
+        /// The server's JSON build locks: a doc's entry is there once a read of it has passed
+        /// its token check and the fast path, and is building or waiting to.
+        json_build_locks: Arc<DashMap<String, Arc<tokio::sync::Mutex<()>>>>,
         token: CancellationToken,
         task: tokio::task::JoinHandle<Result<()>>,
         http: reqwest::Client,
@@ -4851,6 +4871,7 @@ mod test {
             let docs = server.docs.clone();
             let user_access = server.user_access.clone();
             let json_builds = server.json_builds.clone();
+            let json_build_locks = server.json_build_locks.clone();
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let task = tokio::spawn(server.serve(listener, false));
@@ -4862,6 +4883,7 @@ mod test {
                 docs,
                 user_access,
                 json_builds,
+                json_build_locks,
                 token,
                 task,
                 http: reqwest::Client::new(),
@@ -6183,8 +6205,8 @@ mod test {
             assert!(server.docs.get(&id).unwrap().kept_storage_json().is_some());
         }
 
-        /// `GET /d/:doc_id/as-json` on a deployed server: the status and the body.
-        async fn read_json(deployed: &Deployed, token: &str) -> (u16, String) {
+        /// `GET /d/:doc_id/as-json` on a deployed server: the status, `x-update-hash` and body.
+        async fn read_json(deployed: &Deployed, token: &str) -> (u16, String, String) {
             let response = deployed
                 .http
                 .get(format!("http://{}/d/{DOC_ID}/as-json", deployed.addr))
@@ -6193,13 +6215,15 @@ mod test {
                 .await
                 .unwrap();
             let status = response.status().as_u16();
-            (status, response.text().await.unwrap())
+            let hash = response.headers().get("x-update-hash");
+            let hash = hash.map_or("", |h| h.to_str().unwrap()).to_string();
+            (status, hash, response.text().await.unwrap())
         }
 
-        /// as-json on this branch's server: an attributed write shows in the JSON and is
-        /// delivered to the webhook once, reading the JSON delivers nothing, any later write
-        /// replaces the kept build, and the JSON is refused to a user once suspended, as
-        /// as-update is.
+        /// as-json on this branch's server, with a build already kept: an attributed write over
+        /// HTTP and one over a websocket each replace it (new body, new hash), each write is
+        /// delivered to the webhook once with its actor, reading delivers nothing, and the JSON
+        /// is refused to a user once suspended, as as-update is.
         #[tokio::test]
         async fn as_json_with_attributed_writes_the_webhook_and_suspension() {
             let deployed = Deployed::start(Switches {
@@ -6213,39 +6237,124 @@ mod test {
                 .await
                 .unwrap();
             let root = deployed.root();
-
-            let client = yrs::Doc::with_client_id(1);
-            assert_eq!(deployed.update(&alice, edit(&client, "a", "x")).await, 200);
-            let expected_actor = Some(Actor {
+            let actors = || -> Vec<Option<Actor>> {
+                let events = deployed.events.lock().unwrap();
+                events.iter().map(|e| e.actor.clone()).collect()
+            };
+            let alice_actor = Some(Actor {
                 user_id: Some("alice".to_string()),
                 writer: Some("ui".to_string()),
             });
-            assert_eq!(
-                read_json(&deployed, &alice).await,
-                (200, r#"{"a":"x"}"#.into())
-            );
-            assert_eq!(
-                read_json(&deployed, &alice).await,
-                (200, r#"{"a":"x"}"#.into())
-            );
-            {
-                let events = deployed.events.lock().unwrap();
-                assert_eq!(events.len(), 1, "reading the JSON delivered an update");
-                assert_eq!(events[0].actor, expected_actor);
-            }
 
-            // A later write, unattributed, replaces the kept build.
-            assert_eq!(deployed.update(&root, edit(&client, "b", "y")).await, 200);
-            let now = (200, r#"{"a":"x","b":"y"}"#.into());
-            assert_eq!(read_json(&deployed, &alice).await, now);
-            assert_eq!(deployed.events.lock().unwrap().len(), 2);
+            // The build is kept: a second read is the same version.
+            let client = yrs::Doc::with_client_id(1);
+            assert_eq!(deployed.update(&root, edit(&client, "a", "x")).await, 200);
+            let (status, first, body) = read_json(&deployed, &alice).await;
+            assert_eq!((status, body.as_str()), (200, r#"{"a":"x"}"#));
+            assert_eq!(read_json(&deployed, &alice).await.1, first);
+
+            // An attributed HTTP write replaces it.
+            assert_eq!(deployed.update(&alice, edit(&client, "b", "y")).await, 200);
+            let (status, second, body) = read_json(&deployed, &alice).await;
+            assert_eq!((status, body.as_str()), (200, r#"{"a":"x","b":"y"}"#));
+            assert_ne!(second, first);
+
+            // So does an attributed websocket write.
+            let mut socket = deployed.connect(&alice).await.unwrap();
+            socket
+                .send(ws_update(edit(&client, "c", "z")))
+                .await
+                .unwrap();
+            eventually("the websocket edit is applied", || actors().len() == 3).await;
+            let (status, third, body) = read_json(&deployed, &alice).await;
+            let now = r#"{"a":"x","b":"y","c":"z"}"#;
+            assert_eq!((status, body.as_str()), (200, now));
+            assert_ne!(third, second);
+            drop(socket);
+
+            // Each write delivered once, with its actor; the reads delivered nothing.
+            let expected = vec![None, alice_actor.clone(), alice_actor];
+            assert_eq!(actors(), expected);
 
             // Suspended: alice's token reads nothing, the server token still does.
             assert_eq!(deployed.suspend("alice", true, &root).await, 204);
             assert_eq!(read_json(&deployed, &alice).await.0, 401);
             assert_eq!(deployed.read(&alice).await, 401);
-            assert_eq!(read_json(&deployed, &root).await, now);
+            assert_eq!(read_json(&deployed, &root).await, (200, third, now.into()));
             deployed.stop().await;
+        }
+
+        /// A doc dropped from memory (as GC drops one) while it is being looked up is loaded
+        /// again, not reported missing: as-json and as-update read through this.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_doc_dropped_during_lookup_is_loaded_again() {
+            let token = CancellationToken::new();
+            let server = Arc::new(server_with_store(&TestStore::default(), &token).await);
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let dropper = tokio::spawn({
+                let (docs, stop) = (server.docs.clone(), stop.clone());
+                async move {
+                    while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                        docs.remove(DOC_ID);
+                        tokio::task::yield_now().await;
+                    }
+                }
+            });
+            let mut failed = 0;
+            for _ in 0..5_000 {
+                if server.get_or_create_doc(DOC_ID).await.is_err() {
+                    failed += 1;
+                }
+            }
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            dropper.await.unwrap();
+            assert_eq!(failed, 0, "lookups that found the doc gone");
+        }
+
+        /// A large build that waited for the build limit fetches its doc again; if the doc was
+        /// dropped meanwhile and its reload hangs, the read gives up after `doc_wait` (503)
+        /// and the build slot is freed, rather than held for as long as the store hangs.
+        #[tokio::test]
+        async fn a_build_waiting_on_a_hung_reload_gives_up_and_frees_its_slot() {
+            let store = TestStore::default();
+            let token = CancellationToken::new();
+            let server = server_with_gc(
+                &store,
+                &token,
+                Duration::from_secs(3600),
+                Duration::from_millis(300),
+            )
+            .await;
+            let server = Arc::new(server);
+            let large = "x".repeat(SMALL_JSON_BUILD);
+            apply(&server, DOC_ID, &edit(&yrs::Doc::new(), "a", &large));
+            let builds = server.json_builds.clone();
+            let permits = builds.available_permits();
+            let held = builds.clone().acquire_many_owned(permits as u32).await;
+
+            let read = tokio::spawn({
+                let server = server.clone();
+                async move { server.storage_json(DOC_ID).await }
+            });
+            // Single-threaded runtime: once the read holds the build lock it runs on to the
+            // build limit and parks there before this test runs again.
+            let locks = server.json_build_locks.clone();
+            eventually("the read waits to build", || locks.contains_key(DOC_ID)).await;
+            tokio::task::yield_now().await;
+            assert!(!read.is_finished());
+
+            // Dropped from memory, as GC drops a doc, and any reload of it hangs.
+            server.docs.remove(DOC_ID);
+            *store.held_key.lock().unwrap() = Some(format!("{DOC_ID}/data.ysweet"));
+            drop(held);
+
+            let read = tokio::time::timeout(Duration::from_secs(5), read).await;
+            let read = read.expect("the read held its build slot with no limit");
+            let error = read.unwrap().err().expect("no doc, so no JSON");
+            assert_eq!(error.0, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(builds.available_permits(), permits);
+            *store.held_key.lock().unwrap() = None;
+            store.held_get_release.add_permits(1);
         }
 
         /// A user suspended while a JSON build of theirs waits or runs gets nothing of it: the
@@ -6269,8 +6378,10 @@ mod test {
             let held = builds.available_permits() as u32;
             let held = builds.acquire_many_owned(held).await.unwrap();
             let suspend_meanwhile = async {
-                // The read is past its first token check and waits for the build limit.
-                tokio::time::sleep(Duration::from_millis(300)).await;
+                // The read has its doc's build lock, so it is past its first token check, and
+                // it cannot build before `held` goes.
+                let locks = &deployed.json_build_locks;
+                eventually("the read waits to build", || locks.contains_key(DOC_ID)).await;
                 assert_eq!(deployed.suspend("alice", true, &root).await, 204);
                 drop(held);
             };
