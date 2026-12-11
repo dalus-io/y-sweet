@@ -6322,17 +6322,38 @@ mod test {
         #[tokio::test]
         async fn a_doc_gone_after_every_load_gives_up() {
             use futures::FutureExt;
+            use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+            /// Loads that finish without the doc, each putting a fresh one in its place, so
+            /// every lookup runs one. After `last` of them a real load follows: a lookup with
+            /// no limit then finds the doc instead of spinning, and the test fails, not hangs.
+            fn gone(
+                loading: Arc<DashMap<String, SharedLoad>>,
+                runs: Arc<AtomicUsize>,
+            ) -> SharedLoad {
+                let last = DOC_LOOKUP_ATTEMPTS * 3;
+                async move {
+                    if runs.fetch_add(1, SeqCst) + 1 < last {
+                        let next = gone(loading.clone(), runs.clone());
+                        loading.insert(DOC_ID.to_string(), next);
+                    } else {
+                        loading.remove(DOC_ID);
+                    }
+                    tokio::task::yield_now().await;
+                    Ok(())
+                }
+                .boxed()
+                .shared()
+            }
+
             let token = CancellationToken::new();
             let server = server_with_store(&TestStore::default(), &token).await;
             server.docs.remove(DOC_ID);
-            // A load under way that finishes without the doc: every lookup joins it.
-            let load: SharedLoad = async { Ok(()) }.boxed().shared();
+            let runs = Arc::new(AtomicUsize::new(0));
+            let load = gone(server.loading.clone(), runs.clone());
             server.loading.insert(DOC_ID.to_string(), load);
-            let found = tokio::time::timeout(Duration::from_secs(5), async {
-                server.get_or_create_doc(DOC_ID).await.map(|_| ())
-            });
-            let error = found.await.expect("looked for the doc without end");
-            let error = error.expect_err("the doc is not there");
+            let found = server.get_or_create_doc(DOC_ID).await.map(|_| ());
+            assert_eq!(runs.load(SeqCst), DOC_LOOKUP_ATTEMPTS, "loads run");
+            let error = found.expect_err("the doc is not there");
             assert_eq!(error.to_string(), "Failed to get-or-create doc");
         }
 
