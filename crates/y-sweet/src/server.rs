@@ -626,8 +626,10 @@ impl Server {
             let doc = doc_json::decode(&update);
             let body = doc
                 .as_ref()
+                .map_err(Clone::clone)
                 .and_then(doc_json::storage_json)
-                .map(Bytes::from);
+                .map(Bytes::from)
+                .ok();
             let built = Arc::new(StorageJson {
                 version,
                 update_hash,
