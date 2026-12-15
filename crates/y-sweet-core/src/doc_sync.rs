@@ -8,6 +8,7 @@ use crate::{
     sync_kv::SyncKv,
 };
 use anyhow::{anyhow, Context, Result};
+use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use yrs::{updates::decoder::Decode, ReadTxn, StateVector, Subscription, Transact, Update};
@@ -189,12 +190,32 @@ pub fn state_as_update(awareness: &RwLock<Awareness>) -> Vec<u8> {
 /// Applies a v1 update to a doc through its awareness (see [DocWithSyncKv::apply_update]).
 // The doc's write lock, as every writer takes it: it orders the write with other writers,
 // readers of the doc, and retirement (see `retire_if_unused`).
-#[allow(clippy::readonly_write_lock)]
 pub fn apply_update_to(
     awareness: &RwLock<Awareness>,
     update: &[u8],
     actor: Option<&Actor>,
 ) -> Result<()> {
+    compare_and_apply(awareness, update, actor, None).map(|_| ())
+}
+
+/// Applies the update only if the current revision matches. The comparison and
+/// mutation share the document lock used by WebSocket writers.
+pub fn apply_update_if_revision(
+    awareness: &RwLock<Awareness>,
+    update: &[u8],
+    actor: Option<&Actor>,
+    expected: &str,
+) -> Result<bool> {
+    compare_and_apply(awareness, update, actor, Some(expected))
+}
+
+#[allow(clippy::readonly_write_lock)]
+fn compare_and_apply(
+    awareness: &RwLock<Awareness>,
+    update: &[u8],
+    actor: Option<&Actor>,
+    expected: Option<&str>,
+) -> Result<bool> {
     let awareness_guard = awareness.write().unwrap();
     let doc = &awareness_guard.doc;
 
@@ -205,9 +226,43 @@ pub fn apply_update_to(
         Some(actor) => doc.transact_mut_with(actor_origin(actor)),
         None => doc.transact_mut(),
     };
+    if expected.is_some_and(|revision| document_revision(&txn) != revision) {
+        return Ok(false);
+    }
     txn.apply_update(update);
 
-    Ok(())
+    Ok(true)
+}
+
+/// Matches the public Yjs fingerprint across encoders. A state vector alone
+/// misses deletion-only edits.
+fn document_revision(txn: &impl ReadTxn) -> String {
+    let snapshot = txn.snapshot();
+    let mut clocks: Vec<_> = snapshot.state_map.iter().collect();
+    clocks.sort_unstable_by_key(|(&client, _)| client);
+    let mut deletions: Vec<_> = snapshot.delete_set.iter().collect();
+    deletions.sort_unstable_by_key(|(&client, _)| client);
+
+    let clocks = clocks
+        .iter()
+        .map(|(client, clock)| format!("{client}:{clock}"))
+        .collect::<Vec<_>>()
+        .join(";");
+    let deletions = deletions
+        .iter()
+        .map(|(client, ranges)| {
+            let mut ranges: Vec<_> = ranges.iter().collect();
+            ranges.sort_unstable_by_key(|range| range.start);
+            let ranges = ranges
+                .iter()
+                .map(|range| format!("{}+{}", range.start, range.end - range.start))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("{client}:{ranges}")
+        })
+        .collect::<Vec<_>>()
+        .join(";");
+    format!("{:x}", Sha256::digest(format!("{clocks}|{deletions}")))
 }
 
 /// Whether a doc still saves its writes: false once it was retired (see
@@ -217,4 +272,57 @@ pub fn apply_update_to(
 pub fn is_live(awareness: &RwLock<Awareness>, sync_kv: &SyncKv) -> bool {
     let _guard = awareness.read().unwrap();
     !sync_kv.is_shutdown()
+}
+
+#[cfg(test)]
+mod revision_tests {
+    use super::*;
+    use yrs::{Doc, Map};
+
+    // Snapshots encoded by the JavaScript Yjs client. The second contains two
+    // clients and a deletion. Fingerprints use Dalus's public revision format.
+    const FIRST: &str = "01020b0028010773746f726167650772656d6f7665640177017828010773746f726167650872657461696e65640177017900";
+    const SECOND: &str = "02020b0021010773746f726167650772656d6f7665640128010773746f726167650872657461696e65640177017901070028010773746f726167650561646465640177017a010b010001";
+    const FIRST_REVISION: &str = "a27c624f54712805526960e68b1a11dfe3e45ac623526beb9743c81887c65ab6";
+    const SECOND_REVISION: &str =
+        "389ad575d31e89b481a263dd2fca18f5c1cc06a5ac60c5a9f43f8125f49b534c";
+
+    fn bytes(hex: &str) -> Vec<u8> {
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn guarded_update_matches_the_public_revision_and_rejects_its_reuse() {
+        let awareness = RwLock::new(Awareness::new(Doc::new()));
+        apply_update_to(&awareness, &bytes(FIRST), None).unwrap();
+        assert!(
+            apply_update_if_revision(&awareness, &bytes(SECOND), None, FIRST_REVISION).unwrap()
+        );
+        assert!(
+            !apply_update_if_revision(&awareness, &bytes(FIRST), None, FIRST_REVISION).unwrap()
+        );
+        let doc = &awareness.read().unwrap().doc;
+        assert_eq!(document_revision(&doc.transact()), SECOND_REVISION);
+    }
+
+    #[test]
+    fn a_deletion_without_a_new_client_clock_invalidates_the_revision() {
+        let awareness = RwLock::new(Awareness::new(Doc::new()));
+        apply_update_to(&awareness, &bytes(FIRST), None).unwrap();
+        {
+            let guard = awareness.write().unwrap();
+            let root = guard.doc.get_or_insert_map("storage");
+            let before = guard.doc.transact().state_vector();
+            root.remove(&mut guard.doc.transact_mut(), "removed");
+            assert_eq!(guard.doc.transact().state_vector(), before);
+        }
+        let before = state_as_update(&awareness);
+        assert!(
+            !apply_update_if_revision(&awareness, &bytes(SECOND), None, FIRST_REVISION).unwrap()
+        );
+        assert_eq!(state_as_update(&awareness), before);
+    }
 }

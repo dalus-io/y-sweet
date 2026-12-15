@@ -50,7 +50,10 @@ use y_sweet_core::{
     },
     doc_connection::{DocConnection, DOC_NAME},
     doc_json,
-    doc_sync::{apply_update_to, is_live, state_as_update, DocWithSyncKv, StorageJson},
+    doc_sync::{
+        apply_update_if_revision, apply_update_to, is_live, state_as_update, DocWithSyncKv,
+        StorageJson,
+    },
     store::Store,
     sync::awareness::Awareness,
     sync_kv::SyncKv,
@@ -1116,6 +1119,10 @@ impl Server {
             .route("/d/:doc_id/as-json", get(get_doc_as_json))
             .route("/d/:doc_id/update", post(update_doc))
             .route(
+                "/d/:doc_id/update-if-revision",
+                post(update_doc_if_revision),
+            )
+            .route(
                 "/d/:doc_id/ws/:doc_id2",
                 get(handle_socket_upgrade_full_path),
             )
@@ -1536,7 +1543,36 @@ async fn update_doc(
     let access = server_state
         .verify_doc_token(token.as_deref(), &doc_id)
         .await?;
-    update_doc_inner(doc_id, server_state, access, body).await
+    update_doc_inner(doc_id, server_state, access, body, None).await
+}
+
+async fn update_doc_if_revision(
+    Path(doc_id): Path<String>,
+    State(server_state): State<Arc<Server>>,
+    auth_header: Option<TypedHeader<headers::Authorization<headers::authorization::Bearer>>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, AppError> {
+    let token = get_token_from_header(auth_header);
+    let access = server_state
+        .verify_doc_token(token.as_deref(), &doc_id)
+        .await?;
+    let revision = headers
+        .get("x-y-sweet-expected-revision")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| {
+            value.len() == 64
+                && value
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        })
+        .ok_or_else(|| {
+            AppError(
+                StatusCode::BAD_REQUEST,
+                anyhow!("A valid expected document revision is required."),
+            )
+        })?;
+    update_doc_inner(doc_id, server_state, access, body, Some(revision)).await
 }
 
 async fn update_doc_inner(
@@ -1544,6 +1580,7 @@ async fn update_doc_inner(
     server_state: Arc<Server>,
     access: Access,
     body: Bytes,
+    expected_revision: Option<&str>,
 ) -> Result<Response, AppError> {
     if !matches!(access.doc.authorization, Authorization::Full) {
         return Err(AppError(StatusCode::FORBIDDEN, anyhow!("Unauthorized.")));
@@ -1567,9 +1604,20 @@ async fn update_doc_inner(
     // loading. Checked again under admission, and held until the update is applied (which
     // can wait for the doc lock): see [StillGranted].
     let granted = access.still_granted().await?;
-    if let Err(err) = apply_update_to(&awareness, &body, access.doc.actor.as_ref()) {
+    let actor = access.doc.actor.as_ref();
+    let applied = match expected_revision {
+        Some(revision) => apply_update_if_revision(&awareness, &body, actor, revision),
+        None => apply_update_to(&awareness, &body, actor).map(|()| true),
+    }
+    .map_err(|err| {
         tracing::error!(?err, "Failed to apply update");
-        return Err(AppError(StatusCode::INTERNAL_SERVER_ERROR, err));
+        AppError(StatusCode::INTERNAL_SERVER_ERROR, err)
+    })?;
+    if !applied {
+        return Err(AppError(
+            StatusCode::CONFLICT,
+            anyhow!("The document revision changed."),
+        ));
     }
     drop(granted);
     // Shutdown stopped waiting for this write and started the final saves, which may not hold
@@ -1599,7 +1647,7 @@ async fn update_doc_single(
         authorization,
         actor: None,
     };
-    update_doc_inner(doc_id, server_state, access.into(), body).await
+    update_doc_inner(doc_id, server_state, access.into(), body, None).await
 }
 
 async fn handle_socket_upgrade(
