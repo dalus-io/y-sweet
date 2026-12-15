@@ -74,8 +74,12 @@ const SHOWN_KEYS: &[&str] = &[
     "positionAbsolute", "selected", "source", "sourceHandle", "status", "style",
     "successCriteria", "tags", "target", "targetHandle", "text", "title", "type", "unit",
     "updatedAt", "value", "variableId", "variableType", "viewMode", "width", "x", "y", "zIndex",
+    // Fields of requirements that writers set as plain values.
+    "attachments", "constraints", "customerId", "externalLinks", "jiraLink", "priority",
+    "rationale", "statement", "verification", "verifications",
     // Fields of action nodes that hold script code and output.
-    "analysisResult", "code", "lastExecutionContext", "lastExecutionResult", "script",
+    "actionJobResultId", "analysisResult", "code", "lastExecutionContext",
+    "lastExecutionResult", "line_charts", "pie_charts", "script", "tables",
 ];
 
 /// One step from a value up to its parent, kept leaf first while a refusal unwinds.
