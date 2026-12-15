@@ -34,10 +34,10 @@ tracing = "0.1.37"
 yrs = { version = "0.19.1" }
 yrs-kvstore = "0.3.0"
 
-# For the S3 store's request timeout. reqwest already brings tokio in on these targets; the
-# wasm build (y-sweet-worker) has no timer and applies no timeout.
+# Native checkpoint locking and the S3 store's request timeout. The wasm worker does not
+# run these concurrent checkpoint paths or apply a store timeout.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-tokio = { version = "1.29.1", features = ["time"] }
+tokio = { version = "1.29.1", features = ["sync", "time"] }
 
 [dev-dependencies]
 tokio = { version = "1.29.1", features = ["macros", "rt-multi-thread", "sync", "time"] }
