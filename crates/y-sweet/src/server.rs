@@ -6321,7 +6321,7 @@ mod test {
             // Rule, kind and path; the doc without a storage map has no path.
             let expected = [
                 "multi-key-object object nodes[1].data.lastExecutionResult.*21",
-                "non-finite-number nan variables.*2.value",
+                "non-finite-number nan variables.*2.*5",
                 "unsupported-plain-value undefined edges[0]",
                 "undefined-entry undefined *6",
                 "unsupported-type y-xml-fragment documents",

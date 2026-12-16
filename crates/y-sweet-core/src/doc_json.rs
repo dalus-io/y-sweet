@@ -53,9 +53,10 @@ impl Rule {
     }
 }
 
-/// Field and collection names of the Dalus model that a [Refusal] path shows as they are.
-/// Every other key is shown only by its length, so no key that a user or a script chose
-/// (ids, variable names, keys of script output) reaches the log.
+/// Field and collection names of the Dalus model that a [Refusal] path shows as they are, until
+/// the path passes a masked key or a field of [SCRIPT_OUTPUT_KEYS]. Every other key is shown
+/// only by its length, so no key that a user or a script chose (ids, variable names, keys of
+/// script output) reaches the log.
 #[rustfmt::skip]
 const SHOWN_KEYS: &[&str] = &[
     // Collections of the `storage` map (getDefaultStorage and normalizeStorage of the web).
@@ -80,6 +81,16 @@ const SHOWN_KEYS: &[&str] = &[
     // Fields of action nodes that hold script code and output.
     "actionJobResultId", "analysisResult", "code", "lastExecutionContext",
     "lastExecutionResult", "line_charts", "pie_charts", "script", "tables",
+];
+
+/// Fields of [SHOWN_KEYS] whose content a script writes, with keys that the script chose.
+const SCRIPT_OUTPUT_KEYS: &[&str] = &[
+    "analysisResult",
+    "lastExecutionContext",
+    "lastExecutionResult",
+    "line_charts",
+    "pie_charts",
+    "tables",
 ];
 
 /// One step from a value up to its parent, kept leaf first while a refusal unwinds.
@@ -129,16 +140,24 @@ impl Refusal {
     }
 
     /// Where the value sits under `storage`, for example `nodes[3].data.lastExecutionResult.*6`:
-    /// `*6` is a key of 6 characters that is not in [SHOWN_KEYS], `[3]` an array position.
+    /// `*6` is a key of 6 characters, `[3]` an array position. A key is shown by name only
+    /// when it is in [SHOWN_KEYS] and no key above it is masked or in [SCRIPT_OUTPUT_KEYS].
     /// Empty for a refusal of the whole document.
     pub fn path(&self) -> String {
         let mut path = String::new();
+        let mut masked = false;
         for (i, step) in self.steps.iter().rev().take(MAX_SHOWN_STEPS).enumerate() {
             let dot = if i > 0 { "." } else { "" };
             let _ = match step {
+                Step::Key(k) if masked => write!(path, "{dot}*{}", k.chars().count()),
                 Step::Key(k) => write!(path, "{dot}{k}"),
                 Step::MaskedKey(len) => write!(path, "{dot}*{len}"),
                 Step::Item(index) => write!(path, "[{index}]"),
+            };
+            masked |= match step {
+                Step::Key(k) => SCRIPT_OUTPUT_KEYS.contains(k),
+                Step::MaskedKey(_) => true,
+                Step::Item(_) => false,
             };
         }
         let left_out = self.steps.len().saturating_sub(MAX_SHOWN_STEPS);
@@ -542,6 +561,38 @@ mod tests {
         assert_eq!(path, "nodes[1].data.lastExecutionResult.*18[1]");
         assert!(!path.contains("Cyclops") && !path.contains(secret));
         assert!(SHOWN_KEYS.iter().all(|k| !k.starts_with('*')));
+    }
+
+    #[test]
+    fn a_refusal_masks_shown_names_below_script_output_and_below_a_masked_key() {
+        // Script output whose keys a customer chose, also when they equal a shown name.
+        let under_node_data = |field: &str, output: &str| {
+            let got = refusal(|t, s| {
+                let nodes = s.insert(t, "nodes", ArrayPrelim::default());
+                let node = nodes.push_back(t, MapPrelim::default());
+                let data = node.insert(t, "data", MapPrelim::default());
+                data.insert(t, field, Any::from_json(output).unwrap());
+            });
+            why(got).unwrap().2
+        };
+        let output = r#"{"status":{"data":{"ok":1,"n":2}}}"#;
+        for field in ["lastExecutionResult", "lastExecutionContext", "analysisResult"] {
+            let path = format!("nodes[0].data.{field}.*6.*4");
+            assert_eq!(under_node_data(field, output), path);
+        }
+        let table = r#"[{"data":[{"status":{"a":1,"b":2}}]}]"#;
+        for field in ["tables", "line_charts", "pie_charts"] {
+            let path = format!("nodes[0].data.{field}[0].*4[0].*6");
+            assert_eq!(under_node_data(field, table), path);
+        }
+        // Below a key that is masked, a shown name is masked too.
+        let got = refusal(|t, s| {
+            let variables = s.insert(t, "variables", MapPrelim::default());
+            let entry = variables.insert(t, "Kunde-Wert", MapPrelim::default());
+            let value = entry.insert(t, "value", MapPrelim::default());
+            value.insert(t, "status", f64::NAN);
+        });
+        assert_eq!(why(got).unwrap().2, "variables.*10.*5.*6");
     }
 
     #[test]
