@@ -144,6 +144,16 @@ impl Refusal {
     /// when it is in [SHOWN_KEYS] and no key above it is masked or in [SCRIPT_OUTPUT_KEYS].
     /// Empty for a refusal of the whole document.
     pub fn path(&self) -> String {
+        self.render(true)
+    }
+
+    /// [Refusal::path] with every array position left out (`nodes[].value`), so a value that
+    /// only moves to another position keeps its place.
+    pub fn place(&self) -> String {
+        self.render(false)
+    }
+
+    fn render(&self, positions: bool) -> String {
         let mut path = String::new();
         let mut masked = false;
         for (i, step) in self.steps.iter().rev().take(MAX_SHOWN_STEPS).enumerate() {
@@ -152,7 +162,8 @@ impl Refusal {
                 Step::Key(k) if masked => write!(path, "{dot}*{}", k.chars().count()),
                 Step::Key(k) => write!(path, "{dot}{k}"),
                 Step::MaskedKey(len) => write!(path, "{dot}*{len}"),
-                Step::Item(index) => write!(path, "[{index}]"),
+                Step::Item(index) if positions => write!(path, "[{index}]"),
+                Step::Item(_) => write!(path, "[]"),
             };
             masked |= match step {
                 Step::Key(k) => SCRIPT_OUTPUT_KEYS.contains(k),
@@ -556,6 +567,8 @@ mod tests {
             let output = format!(r#"{{"{secret}":[1,{{"x":2,"y":3}}]}}"#);
             data.insert(t, "lastExecutionResult", Any::from_json(&output).unwrap());
         });
+        let place = got.as_ref().unwrap_err().place();
+        assert_eq!(place, "nodes[].data.lastExecutionResult.*18[]");
         let (rule, kind, path) = why(got).unwrap();
         assert_eq!((rule, kind), ("multi-key-object", "object"));
         assert_eq!(path, "nodes[1].data.lastExecutionResult.*18[1]");

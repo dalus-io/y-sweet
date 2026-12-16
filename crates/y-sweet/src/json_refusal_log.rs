@@ -17,7 +17,8 @@ struct Logged {
     version: u64,
     rule: Rule,
     kind: &'static str,
-    path: String,
+    /// The path without array positions, so a value that only moved is the same reason.
+    place: String,
     at: Instant,
     /// Refused builds of this document since this line that got no line of their own.
     held_back: u64,
@@ -46,7 +47,8 @@ impl JsonRefusalLog {
 
     /// Records the outcome of one JSON build. A refusal is logged unless a line for the same
     /// version, or for the same reason within the interval, went out for this document; a
-    /// served build clears the document, so its next refusal is logged at once.
+    /// served build clears the document, so its next refusal is logged at once. The reason is
+    /// the rule, the kind and the path without array positions.
     pub(crate) fn build_done(
         &self,
         doc_id: &str,
@@ -60,11 +62,11 @@ impl JsonRefusalLog {
             logged.remove(doc_id);
             return;
         };
-        let path = refusal.path();
+        let place = refusal.place();
         let now = Instant::now();
         if let Some(last) = logged.get_mut(doc_id) {
-            let reason = (refusal.rule, refusal.kind, path.as_str());
-            let same = (last.rule, last.kind, last.path.as_str()) == reason;
+            let reason = (refusal.rule, refusal.kind, place.as_str());
+            let same = (last.rule, last.kind, last.place.as_str()) == reason;
             if last.version == version || (same && now.duration_since(last.at) < self.interval) {
                 last.held_back += 1;
                 return;
@@ -81,7 +83,7 @@ impl JsonRefusalLog {
             version,
             rule: refusal.rule,
             kind: refusal.kind,
-            path: path.clone(),
+            place,
             at: now,
             held_back: 0,
         };
@@ -93,7 +95,7 @@ impl JsonRefusalLog {
             version,
             rule = refusal.rule.name(),
             kind = refusal.kind,
-            path = %path,
+            path = %refusal.path(),
             update_bytes,
             update_hash8 = update_hash.get(..8).unwrap_or(update_hash),
             held_back,
@@ -194,5 +196,36 @@ mod tests {
         assert!(has(3, "version=6") && has(3, "held_back=0"));
         let clean = |l: &String| l.contains("INFO") && !l.contains("kundenWert");
         assert!(lines.iter().all(clean));
+    }
+
+    /// The refusal of a NaN in the node at `position` of `nodes`.
+    fn refusal_in_node(position: usize) -> Refusal {
+        use yrs::{Array, ArrayPrelim, MapPrelim};
+        let doc = Doc::new();
+        let storage = doc.get_or_insert_map("storage");
+        let mut txn = doc.transact_mut();
+        let nodes = storage.insert(&mut txn, "nodes", ArrayPrelim::default());
+        for _ in 0..position {
+            nodes.push_back(&mut txn, MapPrelim::default());
+        }
+        let node = nodes.push_back(&mut txn, MapPrelim::default());
+        node.insert(&mut txn, "value", f64::NAN);
+        drop(txn);
+        let update = doc.transact().encode_state_as_update_v1(&Default::default());
+        storage_json(&decode(&update).unwrap()).unwrap_err()
+    }
+
+    #[test]
+    fn a_value_that_only_moves_to_another_position_is_held_back() {
+        captured::lines_with("");
+        let log = JsonRefusalLog::new(Duration::from_secs(600));
+        let doc = "log-moved-doc";
+        let hash = "0123456789abcdef";
+        log.build_done(doc, 1, hash, 10, Some(&refusal_in_node(20)));
+        log.build_done(doc, 2, hash, 10, Some(&refusal_in_node(19))); // a node before it went
+        log.build_done(doc, 3, hash, 10, Some(&refusal_in_node(21))); // a node before it came
+        let lines = captured::lines_with(doc);
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+        assert!(lines[0].contains("path=nodes[20].value "), "{}", lines[0]);
     }
 }
