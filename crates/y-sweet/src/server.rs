@@ -6206,15 +6206,11 @@ mod test {
             assert_eq!(builds.available_permits(), permits);
         }
 
-        #[tokio::test]
-        async fn a_build_is_kept_when_its_request_goes_away() {
-            let server =
-                Arc::new(server_on(&HeldStore::new(true, true), Duration::from_secs(60)).await);
-            let id = server.create_doc().await.unwrap();
-            let large = "x".repeat(SMALL_JSON_BUILD);
-            apply(&server, &id, &edit(&yrs::Doc::new(), "a", &large));
+        /// Starts a JSON build of `id`, drops its request once the build runs, and waits for
+        /// the build to end.
+        async fn drop_a_read_mid_build(server: &Arc<Server>, id: &str) {
             let permits = server.json_builds.available_permits();
-            let (s, id2) = (server.clone(), id.clone());
+            let (s, id2) = (server.clone(), id.to_owned());
             let read = tokio::spawn(async move { s.storage_json(&id2).await });
             while server.json_builds.available_permits() == permits {
                 tokio::task::yield_now().await;
@@ -6223,7 +6219,36 @@ mod test {
             while server.json_builds.available_permits() < permits {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
+        }
+
+        #[tokio::test]
+        async fn a_build_is_kept_when_its_request_goes_away() {
+            let server =
+                Arc::new(server_on(&HeldStore::new(true, true), Duration::from_secs(60)).await);
+            let id = server.create_doc().await.unwrap();
+            let large = "x".repeat(SMALL_JSON_BUILD);
+            apply(&server, &id, &edit(&yrs::Doc::new(), "a", &large));
+            drop_a_read_mid_build(&server, &id).await;
             assert!(server.docs.get(&id).unwrap().kept_storage_json().is_some());
+        }
+
+        #[tokio::test]
+        async fn a_refusal_is_logged_when_its_request_goes_away() {
+            use crate::json_refusal_log::captured;
+            use yrs::Map;
+            captured::lines_with("");
+            let server =
+                Arc::new(server_on(&HeldStore::new(true, true), Duration::from_secs(60)).await);
+            let large = "x".repeat(SMALL_JSON_BUILD);
+            let id = doc_with(&server, |t, storage| {
+                storage.insert(t, "a", large);
+                storage.insert(t, "b", f64::NAN);
+            })
+            .await;
+            drop_a_read_mid_build(&server, &id).await;
+            let kept = server.docs.get(&id).unwrap().kept_storage_json();
+            assert!(kept.unwrap().body.is_none(), "kept as refused");
+            assert_eq!(captured::lines_with(&id).len(), 1);
         }
 
         /// The update a client makes when `write` edits its `storage` map.
