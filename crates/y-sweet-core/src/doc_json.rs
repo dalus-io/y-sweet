@@ -558,7 +558,7 @@ mod tests {
         assert_eq!(why(two_refused(false)), nan);
 
         // A key a customer chose, deep in script output, under schema names and array positions.
-        let secret = "Cyclops-Thruster-7";
+        let secret = "Orionis-Thruster-7";
         let got = refusal(|t, s| {
             let nodes = s.insert(t, "nodes", ArrayPrelim::default());
             nodes.push_back(t, MapPrelim::default());
@@ -572,7 +572,7 @@ mod tests {
         let (rule, kind, path) = why(got).unwrap();
         assert_eq!((rule, kind), ("multi-key-object", "object"));
         assert_eq!(path, "nodes[1].data.lastExecutionResult.*18[1]");
-        assert!(!path.contains("Cyclops") && !path.contains(secret));
+        assert!(!path.contains("Orionis") && !path.contains(secret));
         assert!(SHOWN_KEYS.iter().all(|k| !k.starts_with('*')));
     }
 
