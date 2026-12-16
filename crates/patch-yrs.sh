@@ -1,6 +1,7 @@
 #!/bin/sh
 # Unpacks yrs from crates.io into yrs-patched/ and applies yrs.patch, which keeps map
-# entries in insertion order so the as-json route writes keys in the order yjs does.
+# entries in insertion order so the as-json route writes keys in the order yjs does, and
+# writes the keys of plain objects in sorted order so a doc encodes to the same bytes at each load.
 # Cargo.toml points yrs at that folder, so run this once before building the workspace.
 # A second run leaves an already patched folder alone.
 set -eu

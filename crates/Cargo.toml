@@ -10,6 +10,7 @@ exclude = [
     "y-sweet-worker",
 ]
 
-# yrs with insertion-ordered map entries, so JSON key order matches yjs; made by patch-yrs.sh.
+# yrs with insertion-ordered map entries, so JSON key order matches yjs, and plain objects
+# encoded in sorted key order; made by patch-yrs.sh.
 [patch.crates-io]
 yrs = { path = "yrs-patched" }
