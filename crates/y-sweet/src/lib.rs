@@ -6,4 +6,5 @@ pub mod server;
 pub mod stores;
 pub mod update_webhook;
 
+mod json_refusal_log;
 mod user_access;

@@ -1,3 +1,4 @@
+use crate::json_refusal_log::JsonRefusalLog;
 use crate::update_webhook::{self, UpdateWebhookConfig};
 use crate::user_access::UserAccess;
 use anyhow::{anyhow, Result};
@@ -315,6 +316,8 @@ pub struct Server {
     /// Large JSON builds that may decode at once (`Y_SWEET_JSON_BUILDS`, 1 to 64, default 2),
     /// each holding a second copy of its document in memory.
     json_builds: Arc<tokio::sync::Semaphore>,
+    /// Logs why a document version cannot be served as JSON (`Y_SWEET_JSON_REFUSAL_LOG_SECONDS`).
+    json_refusals: Arc<JsonRefusalLog>,
     doc_worker_tracker: TaskTracker,
     store: Option<Arc<Box<dyn Store>>>,
     checkpoint_freq: Duration,
@@ -472,6 +475,7 @@ impl Server {
             store: store.map(Arc::new),
             json_build_locks: Arc::new(DashMap::new()),
             json_builds: Arc::new(tokio::sync::Semaphore::new(json_builds)),
+            json_refusals: Arc::new(JsonRefusalLog::from_env()),
             checkpoint_freq,
             authenticator,
             url_prefix,
@@ -621,13 +625,21 @@ impl Server {
             break (slot, update, version);
         };
         let (tx, rx) = tokio::sync::oneshot::channel();
+        let (refusals, doc_id) = (self.json_refusals.clone(), doc_id.to_owned());
         tokio::task::spawn_blocking(move || {
             let update_hash = doc_json::update_hash(&update);
             let doc = doc_json::decode(&update);
             let body = doc
                 .as_ref()
-                .and_then(doc_json::storage_json)
-                .map(Bytes::from);
+                .map_err(Clone::clone)
+                .and_then(doc_json::storage_json);
+            let (body, refusal) = match body {
+                Ok(body) => (Some(Bytes::from(body)), None),
+                Err(refusal) => (None, Some(refusal)),
+            };
+            // Before the answer, so a 204 is never seen before its line.
+            let bytes = update.len();
+            refusals.build_done(&doc_id, version, &update_hash, bytes, refusal.as_ref());
             let built = Arc::new(StorageJson {
                 version,
                 update_hash,
@@ -6194,15 +6206,11 @@ mod test {
             assert_eq!(builds.available_permits(), permits);
         }
 
-        #[tokio::test]
-        async fn a_build_is_kept_when_its_request_goes_away() {
-            let server =
-                Arc::new(server_on(&HeldStore::new(true, true), Duration::from_secs(60)).await);
-            let id = server.create_doc().await.unwrap();
-            let large = "x".repeat(SMALL_JSON_BUILD);
-            apply(&server, &id, &edit(&yrs::Doc::new(), "a", &large));
+        /// Starts a JSON build of `id`, drops its request once the build runs, and waits for
+        /// the build to end.
+        async fn drop_a_read_mid_build(server: &Arc<Server>, id: &str) {
             let permits = server.json_builds.available_permits();
-            let (s, id2) = (server.clone(), id.clone());
+            let (s, id2) = (server.clone(), id.to_owned());
             let read = tokio::spawn(async move { s.storage_json(&id2).await });
             while server.json_builds.available_permits() == permits {
                 tokio::task::yield_now().await;
@@ -6211,7 +6219,186 @@ mod test {
             while server.json_builds.available_permits() < permits {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
+        }
+
+        #[tokio::test]
+        async fn a_build_is_kept_when_its_request_goes_away() {
+            let server =
+                Arc::new(server_on(&HeldStore::new(true, true), Duration::from_secs(60)).await);
+            let id = server.create_doc().await.unwrap();
+            let large = "x".repeat(SMALL_JSON_BUILD);
+            apply(&server, &id, &edit(&yrs::Doc::new(), "a", &large));
+            drop_a_read_mid_build(&server, &id).await;
             assert!(server.docs.get(&id).unwrap().kept_storage_json().is_some());
+        }
+
+        #[tokio::test]
+        async fn a_refusal_is_logged_when_its_request_goes_away() {
+            use crate::json_refusal_log::captured;
+            use yrs::Map;
+            captured::lines_with("");
+            let server =
+                Arc::new(server_on(&HeldStore::new(true, true), Duration::from_secs(60)).await);
+            let large = "x".repeat(SMALL_JSON_BUILD);
+            let id = doc_with(&server, |t, storage| {
+                storage.insert(t, "a", large);
+                storage.insert(t, "b", f64::NAN);
+            })
+            .await;
+            drop_a_read_mid_build(&server, &id).await;
+            let kept = server.docs.get(&id).unwrap().kept_storage_json();
+            assert!(kept.unwrap().body.is_none(), "kept as refused");
+            assert_eq!(captured::lines_with(&id).len(), 1);
+        }
+
+        /// The update a client makes when `write` edits its `storage` map.
+        fn write_storage(
+            client: &yrs::Doc,
+            write: impl FnOnce(&mut yrs::TransactionMut, yrs::MapRef),
+        ) -> Vec<u8> {
+            use yrs::{ReadTxn, Transact};
+            let before = client.transact().state_vector();
+            let storage = client.get_or_insert_map("storage");
+            write(&mut client.transact_mut(), storage);
+            client.transact().encode_state_as_update_v1(&before)
+        }
+
+        /// A new doc on `server` holding what `write` puts in its `storage` map.
+        async fn doc_with(
+            server: &Server,
+            write: impl FnOnce(&mut yrs::TransactionMut, yrs::MapRef),
+        ) -> String {
+            let id = server.create_doc().await.unwrap();
+            apply(server, &id, &write_storage(&yrs::Doc::new(), write));
+            id
+        }
+
+        /// A model whose second node holds script output with a key that a customer chose.
+        fn script_output(t: &mut yrs::TransactionMut, storage: yrs::MapRef) {
+            use yrs::{Any, Array, ArrayPrelim, Map, MapPrelim};
+            let nodes = storage.insert(t, "nodes", ArrayPrelim::default());
+            nodes.push_back(t, MapPrelim::default());
+            let node = nodes.push_back(t, MapPrelim::default());
+            let data = node.insert(t, "data", MapPrelim::default());
+            let output = r#"{"Kunde-Triebwerk-Daten":{"schub":1,"masse":2}}"#;
+            data.insert(t, "lastExecutionResult", Any::from_json(output).unwrap());
+        }
+
+        fn nan_variable(t: &mut yrs::TransactionMut, storage: yrs::MapRef) {
+            use yrs::{Map, MapPrelim};
+            let variables = storage.insert(t, "variables", MapPrelim::default());
+            let v1 = variables.insert(t, "v1", MapPrelim::default());
+            v1.insert(t, "value", f64::NAN);
+        }
+
+        fn undefined_edge(t: &mut yrs::TransactionMut, storage: yrs::MapRef) {
+            use yrs::{Any, Array, ArrayPrelim, Map};
+            let edges = storage.insert(t, "edges", ArrayPrelim::default());
+            edges.push_back(t, Any::Undefined);
+        }
+
+        fn undefined_top_level_entry(t: &mut yrs::TransactionMut, storage: yrs::MapRef) {
+            use yrs::{Any, Map};
+            storage.insert(t, "kunde1", Any::Undefined);
+        }
+
+        fn xml_documents(t: &mut yrs::TransactionMut, storage: yrs::MapRef) {
+            use yrs::{Map, XmlFragmentPrelim};
+            storage.insert(t, "documents", XmlFragmentPrelim::default());
+        }
+
+        fn proto_key(t: &mut yrs::TransactionMut, storage: yrs::MapRef) {
+            use yrs::Map;
+            storage.insert(t, "__proto__", "x");
+        }
+
+        fn new_title(t: &mut yrs::TransactionMut, storage: yrs::MapRef) {
+            use yrs::Map;
+            storage.insert(t, "title", "x");
+        }
+
+        /// The part of a refusal line that names the rule, the kind and the path.
+        fn reason(rule: &str, kind: &str, path: &str) -> String {
+            format!(r#"rule="{rule}" kind="{kind}" path={path} "#)
+        }
+
+        #[tokio::test]
+        async fn a_refused_version_is_logged_once_with_its_rule_kind_and_masked_path() {
+            use crate::json_refusal_log::{captured, JsonRefusalLog};
+            type Write = fn(&mut yrs::TransactionMut, yrs::MapRef);
+            captured::lines_with("");
+            let mut server = server_on(&HeldStore::new(true, true), Duration::from_secs(60)).await;
+            server.json_refusals = Arc::new(JsonRefusalLog::new(Duration::ZERO));
+            let server = Arc::new(server);
+            let writes: [Write; 6] = [
+                script_output,
+                nan_variable,
+                undefined_edge,
+                undefined_top_level_entry,
+                xml_documents,
+                proto_key,
+            ];
+            let mut docs = Vec::new();
+            for write in writes {
+                docs.push(doc_with(&server, write).await);
+            }
+            docs.push(server.create_doc().await.unwrap()); // no storage map
+            // Rule, kind and path; the doc without a storage map has no path.
+            let expected = [
+                "multi-key-object object nodes[1].data.lastExecutionResult.*21",
+                "non-finite-number nan variables.*2.*5",
+                "unsupported-plain-value undefined edges[0]",
+                "undefined-entry undefined *6",
+                "unsupported-type y-xml-fragment documents",
+                "proto-key string *9",
+                "no-storage-map missing ",
+            ];
+            for id in &docs {
+                for _ in 0..3 {
+                    let status = as_json(&server, None, id, "").await.0;
+                    assert_eq!(status, StatusCode::NO_CONTENT);
+                }
+            }
+            for (id, expected) in docs.iter().zip(expected) {
+                let lines = captured::lines_with(id);
+                assert_eq!(lines.len(), 1, "one line for one version: {lines:#?}");
+                let line = &lines[0];
+                let (rule, kind_path) = expected.split_once(' ').unwrap();
+                let (kind, path) = kind_path.split_once(' ').unwrap_or((kind_path, ""));
+                let expected = reason(rule, kind, path);
+                assert!(line.contains(&expected), "{expected} in {line}");
+                assert!(line.contains("held_back=0"), "{line}");
+                for word in ["Kunde", "Triebwerk", "schub", "masse", "kunde1"] {
+                    assert!(!line.contains(word), "{word} in {line}");
+                }
+            }
+            // A new version of the first doc, refused for the same reason, gets its own line.
+            let edit = write_storage(&yrs::Doc::new(), new_title);
+            apply(&server, &docs[0], &edit);
+            let status = as_json(&server, None, &docs[0], "").await.0;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+            let all = captured::lines_with(&docs[0]);
+            assert_eq!(all.len(), 2, "{all:#?}");
+        }
+
+        #[tokio::test]
+        async fn a_served_doc_and_a_refused_repeat_log_nothing() {
+            use crate::json_refusal_log::captured;
+            captured::lines_with("");
+            let server =
+                Arc::new(server_on(&HeldStore::new(true, true), Duration::from_secs(60)).await);
+            let served = doc_with(&server, new_title).await;
+            assert_eq!(as_json(&server, None, &served, "").await.0, StatusCode::OK);
+            assert!(captured::lines_with(&served).is_empty());
+            // With the default interval, a new version refused for the same reason is held back.
+            let refused = doc_with(&server, script_output).await;
+            let status = as_json(&server, None, &refused, "").await.0;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+            let edit = write_storage(&yrs::Doc::new(), new_title);
+            apply(&server, &refused, &edit);
+            let status = as_json(&server, None, &refused, "").await.0;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+            assert_eq!(captured::lines_with(&refused).len(), 1);
         }
 
         /// `GET /d/:doc_id/as-json` on a deployed server: the status, `x-update-hash` and body.
