@@ -91,7 +91,9 @@ fn a_plain_map_encodes_in_sorted_key_order() {
     encoder.write_any(&map);
     // Type 118, 8 entries, then each key (length 1) and its number (type 125, integer).
     let entries = [(b'a', 4), (b'b', 7), (b'c', 2), (b'd', 6)];
-    let entries = entries.into_iter().chain([(b'e', 8), (b'f', 3), (b'g', 5), (b'h', 1)]);
+    let entries = entries
+        .into_iter()
+        .chain([(b'e', 8), (b'f', 3), (b'g', 5), (b'h', 1)]);
     let expected: Vec<u8> = [118, 8]
         .into_iter()
         .chain(entries.flat_map(|(k, n)| [1, k, 125, n]))
@@ -114,7 +116,10 @@ fn a_plain_map_gives_one_encoding_however_it_was_built() {
             .collect();
         let outer = Any::Map(Arc::new(HashMap::from([
             ("inner".to_string(), Any::Map(Arc::new(inner.clone()))),
-            ("list".to_string(), Any::Array(Arc::from([Any::Map(Arc::new(inner))]))),
+            (
+                "list".to_string(),
+                Any::Array(Arc::from([Any::Map(Arc::new(inner))])),
+            ),
         ])));
         let mut encoder = EncoderV1::new();
         encoder.write_any(&outer);
