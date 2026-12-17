@@ -589,7 +589,11 @@ mod tests {
             why(got).unwrap().2
         };
         let output = r#"{"status":{"data":{"ok":1,"n":2}}}"#;
-        for field in ["lastExecutionResult", "lastExecutionContext", "analysisResult"] {
+        for field in [
+            "lastExecutionResult",
+            "lastExecutionContext",
+            "analysisResult",
+        ] {
             let path = format!("nodes[0].data.{field}.*6.*4");
             assert_eq!(under_node_data(field, output), path);
         }

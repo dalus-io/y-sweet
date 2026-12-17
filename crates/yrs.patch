@@ -11,6 +11,33 @@ diff -ruN a/Cargo.toml b/Cargo.toml
  [dependencies.serde]
  version = "1.0"
  features = [
+diff -ruN a/src/any.rs b/src/any.rs
+--- a/src/any.rs
++++ b/src/any.rs
+@@ -8,6 +8,12 @@
+ pub const F64_MAX_SAFE_INTEGER: f64 = (i64::pow(2, 53) - 1) as f64;
+ pub const F64_MIN_SAFE_INTEGER: f64 = -F64_MAX_SAFE_INTEGER;
+ 
++pub(crate) fn sorted_entries(map: &HashMap<String, Any>) -> Vec<(&String, &Any)> {
++    let mut entries: Vec<_> = map.iter().collect();
++    entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
++    entries
++}
++
+ /// Any is an enum with a potentially associated value that is used to represent JSON values
+ /// and supports efficient encoding of those values.
+ #[derive(Debug, Clone, PartialEq)]
+@@ -169,8 +175,8 @@
+                 // TYPE 118: Map
+                 encoder.write_u8(118);
+                 encoder.write_var(map.len() as u64);
+-                for (key, value) in map.as_ref() {
+-                    encoder.write_string(&key);
++                for (key, value) in sorted_entries(map) {
++                    encoder.write_string(key);
+                     value.encode(encoder);
+                 }
+             }
 diff -ruN a/src/block.rs b/src/block.rs
 --- a/src/block.rs
 +++ b/src/block.rs
@@ -102,6 +129,18 @@ diff -ruN a/src/branch.rs b/src/branch.rs
              block_len: 0,
              content_len: 0,
              item: None,
+diff -ruN a/src/encoding/serde/ser.rs b/src/encoding/serde/ser.rs
+--- a/src/encoding/serde/ser.rs
++++ b/src/encoding/serde/ser.rs
+@@ -43,7 +43,7 @@
+             }
+             Any::Map(entries) => {
+                 let mut map = serializer.serialize_map(Some(entries.len()))?;
+-                for (key, value) in entries.iter() {
++                for (key, value) in crate::any::sorted_entries(entries) {
+                     map.serialize_entry(key, value)?;
+                 }
+                 map.end()
 diff -ruN a/src/types/mod.rs b/src/types/mod.rs
 --- a/src/types/mod.rs
 +++ b/src/types/mod.rs

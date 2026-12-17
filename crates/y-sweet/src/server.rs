@@ -6342,7 +6342,8 @@ mod test {
             for write in writes {
                 docs.push(doc_with(&server, write).await);
             }
-            docs.push(server.create_doc().await.unwrap()); // no storage map
+            // The last doc has no storage map.
+            docs.push(server.create_doc().await.unwrap());
             // Rule, kind and path; the doc without a storage map has no path.
             let expected = [
                 "multi-key-object object nodes[1].data.lastExecutionResult.*21",

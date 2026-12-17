@@ -211,7 +211,9 @@ mod tests {
         let node = nodes.push_back(&mut txn, MapPrelim::default());
         node.insert(&mut txn, "value", f64::NAN);
         drop(txn);
-        let update = doc.transact().encode_state_as_update_v1(&Default::default());
+        let update = doc
+            .transact()
+            .encode_state_as_update_v1(&Default::default());
         storage_json(&decode(&update).unwrap()).unwrap_err()
     }
 
