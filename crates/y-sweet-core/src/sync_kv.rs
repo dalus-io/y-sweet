@@ -36,6 +36,8 @@ pub struct SyncKv {
     store: Option<Arc<Box<dyn Store>>>,
     key: String,
     dirty: AtomicBool,
+    #[cfg(not(target_arch = "wasm32"))]
+    checkpoint_lock: tokio::sync::Mutex<()>,
     /// True while a snapshot is being written to the store.
     saving: AtomicBool,
     dirty_callback: Box<dyn Fn() + Send + Sync>,
@@ -73,6 +75,8 @@ impl SyncKv {
             store,
             key,
             dirty: AtomicBool::new(false),
+            #[cfg(not(target_arch = "wasm32"))]
+            checkpoint_lock: tokio::sync::Mutex::new(()),
             saving: AtomicBool::new(false),
             dirty_callback: Box::new(callback),
             shutdown: AtomicBool::new(false),
@@ -190,6 +194,12 @@ impl SyncKv {
                 (self.dirty_callback)();
             }
         }
+    }
+
+    /// Lock shared by the server's checkpoint, shutdown, and request saves.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn checkpoint_lock(&self) -> &tokio::sync::Mutex<()> {
+        &self.checkpoint_lock
     }
 
     pub async fn persist(&self) -> Result<(), Box<dyn std::error::Error>> {

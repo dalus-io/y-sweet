@@ -51,7 +51,10 @@ use y_sweet_core::{
     },
     doc_connection::{DocConnection, DOC_NAME},
     doc_json,
-    doc_sync::{apply_update_to, is_live, state_as_update, DocWithSyncKv, StorageJson},
+    doc_sync::{
+        apply_update_if_revision, apply_update_to, is_live, state_as_update, DocWithSyncKv,
+        StorageJson,
+    },
     store::Store,
     sync::awareness::Awareness,
     sync_kv::SyncKv,
@@ -771,9 +774,6 @@ impl DocLoader {
             // `shut_down`). A child token per doc, so GC can also stop them once it dropped the
             // doc.
             let cancellation_token = self.doc_workers_token.child_token();
-            // Saves of this doc run one at a time, so GC's save cannot report "nothing to
-            // save" while the worker's save of the same changes is still being written.
-            let persist_lock = Arc::new(tokio::sync::Mutex::new(()));
             // Set by GC when it has saved and dropped the doc: its worker must not save again.
             let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
@@ -785,7 +785,6 @@ impl DocLoader {
                     checkpoint_freq,
                     doc_id.clone(),
                     cancellation_token.clone(),
-                    persist_lock.clone(),
                     dropped.clone(),
                 )
                 .instrument(span!(Level::INFO, "save_loop", doc_id=?doc_id)),
@@ -798,7 +797,6 @@ impl DocLoader {
                         doc_id.clone(),
                         checkpoint_freq,
                         cancellation_token,
-                        persist_lock,
                         dropped,
                     )
                     .instrument(span!(Level::INFO, "gc_loop", doc_id=?doc_id)),
@@ -821,7 +819,6 @@ impl Server {
         // This doc's workers' token: cancelled at shutdown, and by this worker once it has
         // dropped the doc.
         cancellation_token: CancellationToken,
-        persist_lock: Arc<tokio::sync::Mutex<()>>,
         dropped: Arc<std::sync::atomic::AtomicBool>,
     ) {
         let mut checkpoints_without_refs = 0;
@@ -864,7 +861,7 @@ impl Server {
                     // after a newer save would overwrite it. A store that hangs therefore holds
                     // up this doc's GC; writers stop waiting for the doc after `doc_wait` (503),
                     // and shutdown after its stage budget.
-                    let saved = Self::compact_and_persist(&sync_kv, &persist_lock).await;
+                    let saved = Self::compact_and_persist(&sync_kv).await;
                     match saved {
                         // A save by the persistence worker failed just before this one, in
                         // a way that may still land.
@@ -909,11 +906,8 @@ impl Server {
     /// The merge is an optimisation, not what makes the save complete: `SyncKv::persist`
     /// writes the whole map, pending log included. So a merge that fails is logged and the save
     /// goes ahead. It runs on a blocking thread because it takes time in proportion to the doc.
-    async fn compact_and_persist(
-        sync_kv: &Arc<SyncKv>,
-        persist_lock: &tokio::sync::Mutex<()>,
-    ) -> Result<(), String> {
-        let _saving = persist_lock.lock().await;
+    async fn compact_and_persist(sync_kv: &Arc<SyncKv>) -> Result<(), String> {
+        let _saving = sync_kv.checkpoint_lock().lock().await;
         let kv = sync_kv.clone();
         match tokio::task::spawn_blocking(move || kv.compact(DOC_NAME)).await {
             Ok(Ok(())) => {}
@@ -933,7 +927,6 @@ impl Server {
         // stop this worker: GC un-retires a doc it could not save, and this worker then keeps
         // retrying the save.
         cancellation_token: CancellationToken,
-        persist_lock: Arc<tokio::sync::Mutex<()>>,
         dropped: Arc<std::sync::atomic::AtomicBool>,
     ) {
         let mut last_save = std::time::Instant::now();
@@ -983,7 +976,7 @@ impl Server {
             }
             let mut retry_in = Duration::from_millis(250);
             loop {
-                let result = Self::compact_and_persist(&sync_kv, &persist_lock).await;
+                let result = Self::compact_and_persist(&sync_kv).await;
                 match result {
                     Ok(()) => {
                         tracing::info!("Done persisting.");
@@ -1127,6 +1120,10 @@ impl Server {
             .route("/doc/:doc_id/as-json", get(get_doc_as_json))
             .route("/d/:doc_id/as-json", get(get_doc_as_json))
             .route("/d/:doc_id/update", post(update_doc))
+            .route(
+                "/d/:doc_id/update-if-revision",
+                post(update_doc_if_revision),
+            )
             .route(
                 "/d/:doc_id/ws/:doc_id2",
                 get(handle_socket_upgrade_full_path),
@@ -1548,7 +1545,36 @@ async fn update_doc(
     let access = server_state
         .verify_doc_token(token.as_deref(), &doc_id)
         .await?;
-    update_doc_inner(doc_id, server_state, access, body).await
+    update_doc_inner(doc_id, server_state, access, body, None).await
+}
+
+async fn update_doc_if_revision(
+    Path(doc_id): Path<String>,
+    State(server_state): State<Arc<Server>>,
+    auth_header: Option<TypedHeader<headers::Authorization<headers::authorization::Bearer>>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, AppError> {
+    let token = get_token_from_header(auth_header);
+    let access = server_state
+        .verify_doc_token(token.as_deref(), &doc_id)
+        .await?;
+    let revision = headers
+        .get("x-y-sweet-expected-revision")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| {
+            value.len() == 64
+                && value
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        })
+        .ok_or_else(|| {
+            AppError(
+                StatusCode::BAD_REQUEST,
+                anyhow!("A valid expected document revision is required."),
+            )
+        })?;
+    update_doc_inner(doc_id, server_state, access, body, Some(revision)).await
 }
 
 async fn update_doc_inner(
@@ -1556,6 +1582,7 @@ async fn update_doc_inner(
     server_state: Arc<Server>,
     access: Access,
     body: Bytes,
+    expected_revision: Option<&str>,
 ) -> Result<Response, AppError> {
     if !matches!(access.doc.authorization, Authorization::Full) {
         return Err(AppError(StatusCode::FORBIDDEN, anyhow!("Unauthorized.")));
@@ -1565,7 +1592,7 @@ async fn update_doc_inner(
     // hold up shutdown. The awareness held from here on keeps GC from retiring the doc, so the
     // update is applied to a doc whose writes are saved, and no lookup or load is needed
     // under admission.
-    let (awareness, _sync_kv) = server_state.live_doc(&doc_id).await?;
+    let (awareness, sync_kv) = server_state.live_doc(&doc_id).await?;
 
     // Admitted only while the gate is open, and held until the update is applied, so
     // shutdown's final save comes after it.
@@ -1579,9 +1606,20 @@ async fn update_doc_inner(
     // loading. Checked again under admission, and held until the update is applied (which
     // can wait for the doc lock): see [StillGranted].
     let granted = access.still_granted().await?;
-    if let Err(err) = apply_update_to(&awareness, &body, access.doc.actor.as_ref()) {
+    let actor = access.doc.actor.as_ref();
+    let applied = match expected_revision {
+        Some(revision) => apply_update_if_revision(&awareness, &body, actor, revision),
+        None => apply_update_to(&awareness, &body, actor).map(|()| true),
+    }
+    .map_err(|err| {
         tracing::error!(?err, "Failed to apply update");
-        return Err(AppError(StatusCode::INTERNAL_SERVER_ERROR, err));
+        AppError(StatusCode::INTERNAL_SERVER_ERROR, err)
+    })?;
+    if !applied {
+        return Err(AppError(
+            StatusCode::CONFLICT,
+            anyhow!("The document revision changed."),
+        ));
     }
     drop(granted);
     // Shutdown stopped waiting for this write and started the final saves, which may not hold
@@ -1593,6 +1631,29 @@ async fn update_doc_inner(
         ));
     }
     drop(admitted);
+    if expected_revision.is_some() && server_state.store.is_some() {
+        // Finish the checkpoint even if the HTTP caller disconnects. Keep the doc live
+        // and share the save lock with the checkpoint worker and the final shutdown save.
+        return tokio::spawn(async move {
+            let _live = awareness;
+            if let Err(error) = Server::compact_and_persist(&sync_kv).await {
+                tracing::error!(%error, "Failed to checkpoint a guarded update");
+                return Err(AppError(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    anyhow!("The guarded update could not be checkpointed."),
+                ));
+            }
+            if sync_kv.is_unsettled() {
+                return Err(AppError(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    anyhow!("The guarded update's checkpoint could not be confirmed."),
+                ));
+            }
+            Ok(StatusCode::OK.into_response())
+        })
+        .await
+        .map_err(|error| AppError(StatusCode::SERVICE_UNAVAILABLE, error.into()))?;
+    }
     drop(awareness);
 
     Ok(StatusCode::OK.into_response())
@@ -1611,7 +1672,7 @@ async fn update_doc_single(
         authorization,
         actor: None,
     };
-    update_doc_inner(doc_id, server_state, access.into(), body).await
+    update_doc_inner(doc_id, server_state, access.into(), body, None).await
 }
 
 async fn handle_socket_upgrade(
@@ -2790,6 +2851,42 @@ mod test {
         assert_eq!(received[0]["events"].as_array().unwrap().len(), 1);
     }
 
+    #[tokio::test]
+    async fn guarded_http_update_checkpoints_before_acknowledging() {
+        use std::sync::atomic::Ordering;
+
+        let cancellation = CancellationToken::new();
+        let store = TestStore::default();
+        let server = Arc::new(server_with_store(&store, &cancellation).await);
+        let update = edit(&yrs::Doc::with_client_id(1), "guarded");
+        let revision = "cbe5cfdf7c2118a9c3d78ef1d684f3afa089201352886449a06a6511cfef74a7";
+
+        let response = update_doc_inner(
+            DOC_ID.to_string(),
+            server.clone(),
+            DocAccess::full().into(),
+            Bytes::from(update.clone()),
+            Some(revision),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(store.sets.load(Ordering::SeqCst), 1);
+
+        store.fail_sets.store(true, Ordering::SeqCst);
+        let result = update_doc_inner(
+            "other-doc".to_owned(),
+            server,
+            DocAccess::full().into(),
+            Bytes::from(update),
+            Some(revision),
+        )
+        .await;
+        assert_eq!(result.unwrap_err().0, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(store.sets.load(Ordering::SeqCst), 1);
+        cancellation.cancel();
+    }
+
     // --- Shutdown ---------------------------------------------------------------------------
 
     /// An in-memory store whose writes can be made to hang, and whose reads of one key wait
@@ -3702,9 +3799,7 @@ mod test {
     /// it from the map.
     async fn save_and_drop_retired(docs: &DashMap<String, DocWithSyncKv>, doc_id: &str) {
         let sync_kv = docs.get(doc_id).unwrap().sync_kv();
-        Server::compact_and_persist(&sync_kv, &tokio::sync::Mutex::new(()))
-            .await
-            .unwrap();
+        Server::compact_and_persist(&sync_kv).await.unwrap();
         docs.remove_if(doc_id, |_, doc| doc.sync_kv().is_shutdown());
     }
 
@@ -3929,7 +4024,6 @@ mod test {
             DOC_ID.to_string(),
             Duration::from_millis(50),
             gc_token.clone(),
-            Arc::new(tokio::sync::Mutex::new(())),
             Arc::default(),
         ));
         // GC has retired the doc and sent snapshot {1}, which has not landed.
@@ -4746,7 +4840,6 @@ mod test {
             DOC_ID.to_string(),
             Duration::from_millis(50),
             CancellationToken::new(),
-            Arc::new(tokio::sync::Mutex::new(())),
             Arc::default(),
         ));
         tokio::time::timeout(Duration::from_secs(10), gc)
@@ -4792,7 +4885,6 @@ mod test {
             Duration::from_secs(3600),
             DOC_ID.to_string(),
             worker_token.clone(),
-            Arc::new(tokio::sync::Mutex::new(())),
             dropped.clone(),
         ));
 
@@ -4804,9 +4896,7 @@ mod test {
         // The successor takes an edit and saves it.
         let (awareness, sync_kv) = server.live_doc(DOC_ID).await.unwrap();
         apply_update_to(&awareness, &map_edit(2), None).unwrap();
-        Server::compact_and_persist(&sync_kv, &tokio::sync::Mutex::new(()))
-            .await
-            .unwrap();
+        Server::compact_and_persist(&sync_kv).await.unwrap();
 
         // Now the dropped copy's worker is stopped, as GC stops it.
         dropped.store(true, std::sync::atomic::Ordering::SeqCst);
