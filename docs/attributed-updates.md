@@ -684,8 +684,12 @@ Nothing is spooled to disk. When the server has to give up on updates, it tries 
 receiver instead of pretending. But the record of what was lost lives in memory too, and can be
 lost with everything else. There are two signals, and they mean different things:
 
-- **`gap_before: true`** on a batch means: since the last batch you acknowledged for this doc, at
-  least one update was applied to *this doc* that you were not, and will not be, sent.
+- **`gap_before: true`** on a batch means: since the last batch the server saw you acknowledge
+  for this doc, you **may have missed** updates to *this doc*, and they will not be sent again.
+  Resync it. It is a possible gap, not proof of a loss: the server raises it whenever it gives
+  up on a delivery, including one you applied but whose `2xx` never reached the server before
+  its retries ran out, and an empty gap batch you already processed but that a reset (below)
+  aborted. A resync in those cases finds nothing missing, which is harmless.
 - **An `instance_id` the receiver has not seen before, that is newer than every id it knows**
   (by `instance_started_at_ms`) means: the server lost its in-memory state, through a restart
   or a reset of its gap tracking (below). It may have lost gaps for **any** doc, not just the
@@ -947,11 +951,16 @@ What to watch:
   `reason=status` points at the receiver (check the `status`: `401` is a secret mismatch, `413` a
   body limit below 12 MiB). `reason=budget` or `channel_full` means the receiver has been down or
   slow long enough to fill the server's memory bound; `held_bytes` shows how full it is.
-  `update webhook gap tracking reset` means more than 4096 docs were waiting to report a gap
-  with nothing else to send, which is more than the server tracks. It does not by itself mean
+  `update webhook gap tracking reset` means more than 4096 docs were waiting to report a gap,
+  which is more than the server tracks: docs with nothing else to send, plus docs whose empty
+  gap batch was still in flight with updates queued behind it. The threshold is on their sum,
+  `discarded_docs + aborted_kept_docs` > 4096, not on `discarded_docs` alone. It does not by itself mean
   the receiver rejected them: the server's own drops fill the same count. Look at what came
   before it: `update webhook batch dropped` with `reason=status` (the receiver rejected
-  batches), `reason=retry_age` (it was unreachable for 10 minutes) or `reason=queue_overflow`,
+  batches), `reason=retry_age` (a delivery used up its 10-minute retry age: the receiver was unreachable,
+  answered `5xx`/`408`/`429` throughout, or the batch waited that long for a concurrency slot;
+  the drop line's `attempt` and `status` and the `error_kind` and `status` on the `update webhook
+  batch retry` lines before it tell which) or `reason=queue_overflow`,
   and the `oversize`, `budget` and `channel_full` counts on `update webhook events dropped`
   (updates the server dropped itself; `held_bytes` shows how full the budget was). Its two
   counts differ: `discarded_docs` are docs the server forgot, whose per-doc
