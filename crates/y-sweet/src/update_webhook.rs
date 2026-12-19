@@ -17,14 +17,16 @@
 //! Nothing here is durable. A batch that cannot be delivered is dropped and the doc's next batch
 //! says so with `gap_before: true`. Gap state lives only in memory, though: a restart, or a reset
 //! of gap tracking (see [Batcher::enforce_gap_only_cap]), discards it, and all that is left is a
-//! new `instance_id` on whatever batch is sent next, for any doc. A doc whose gap was discarded
-//! and that is never written again gets no batch of its own. The receiver therefore has to treat
-//! a new `instance_id` as "every doc may have a gap", not just the doc in that batch.
+//! new `instance_id` on whatever batch is prepared next, for any doc. A doc whose gap was
+//! discarded and that is never written again gets no batch of its own. The receiver therefore
+//! has to treat a new, newest `instance_id` as "every doc may have a gap", not just the doc in
+//! that batch.
 //!
 //! Every batch also carries `instance_started_at_ms`, when its `instance_id` was minted, because
 //! ids do not arrive in the order they were minted: a batch prepared before a reset keeps
-//! retrying under the old id (and old time) after batches under the new one went out. A
-//! receiver orders instances by that time, never by arrival.
+//! retrying under the old id (and old time), and can be delivered after batches of the new one.
+//! A receiver orders instances by that time, never by arrival. It strictly increases only
+//! within one process; across restarts it rests on the wall clock.
 //!
 //! Update bytes, user ids and the signing secret are never logged, at any level.
 
@@ -703,9 +705,9 @@ impl Batcher {
     /// `instance_id` is replaced. Sequence numbers keep running.
     ///
     /// This loses information on purpose: a discarded doc is never sent its own gap signal. What
-    /// remains is the new `instance_id` on the next batch sent for any doc, and by the payload
-    /// contract a receiver that sees an `instance_id` for the first time must resync every doc it
-    /// knew under earlier ids, not only the doc in that batch. If nothing at all is sent after
+    /// remains is the new `instance_id` on the next batch prepared for any doc, and by the payload
+    /// contract a receiver that sees a newer `instance_id` for the first time must resync every
+    /// doc it knew under earlier ids, not only the doc in that batch. If nothing at all is sent after
     /// the reset, the receiver learns nothing until something is.
     ///
     /// Docs with events open, queued or in flight are kept; their later batches carry the new
@@ -2607,6 +2609,111 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2));
     }
 
+    /// The case `instance_started_at_ms` exists for: a batch prepared before gap tracking resets
+    /// keeps retrying under the old id, and reaches the receiver after a batch of the new id.
+    #[tokio::test]
+    async fn a_batch_retried_across_a_reset_arrives_late_under_its_old_instance() {
+        use std::sync::atomic::AtomicBool;
+
+        // "old" is unavailable (503, retried) until `accept_old`; the gap docs are rejected
+        // (401, terminal) so they become gap-only; "new" is accepted.
+        let accept_old = Arc::new(AtomicBool::new(false));
+        let (url, requests) = receiver({
+            let accept_old = accept_old.clone();
+            move |_, body| match body["doc_id"].as_str().unwrap() {
+                "old" if accept_old.load(Ordering::SeqCst) => StatusCode::OK,
+                "old" => StatusCode::SERVICE_UNAVAILABLE,
+                "new" => StatusCode::OK,
+                _ => StatusCode::UNAUTHORIZED,
+            }
+        })
+        .await;
+        let running = run(UpdateWebhookConfig {
+            max_gap_only_docs: 2,
+            ..dispatcher_config(url)
+        });
+        let of_doc = |doc_id: &str| -> Vec<Request> {
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.body["doc_id"] == doc_id)
+                .cloned()
+                .collect()
+        };
+        let wait_for = |doc_id: &'static str, count: usize| {
+            let of_doc = &of_doc;
+            async move {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    let seen = of_doc(doc_id);
+                    if seen.len() >= count {
+                        return seen;
+                    }
+                    assert!(Instant::now() < deadline, "timed out waiting for {doc_id}");
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        };
+
+        // A real batch, prepared under the first instance, is retrying.
+        running.emit("old");
+        let old_attempts = wait_for("old", 2).await;
+        let old_instance = old_attempts[0].body["instance_id"].clone();
+        let old_started_at = old_attempts[0].body["instance_started_at_ms"]
+            .as_u64()
+            .unwrap();
+
+        // Three gap-only docs, one over the cap: gap tracking resets and the id rotates.
+        // "old" holds an event, so it keeps its state and its in-flight batch.
+        for doc_id in ["g1", "g2", "g3"] {
+            running.emit(doc_id);
+        }
+        for doc_id in ["g1", "g2", "g3"] {
+            wait_for(doc_id, 1).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        // A batch prepared after the reset is accepted while "old" is still being retried.
+        running.emit("new");
+        let new = wait_for("new", 1).await.remove(0);
+        assert_eq!(new.status, 200);
+        assert_ne!(new.body["instance_id"], old_instance);
+        let new_started_at = new.body["instance_started_at_ms"].as_u64().unwrap();
+        assert!(
+            new_started_at > old_started_at,
+            "new instance started at {new_started_at}, old at {old_started_at}"
+        );
+        let retries_before = of_doc("old").len();
+        assert!(of_doc("old").iter().all(|r| r.status == 503));
+
+        // Now the old batch gets through: after the new instance's batch, still under the old
+        // id and its original start time, byte for byte the body it was first sent with.
+        accept_old.store(true, Ordering::SeqCst);
+        let old_attempts = wait_for("old", retries_before + 1).await;
+        let delivered = old_attempts.last().unwrap();
+        assert_eq!(delivered.status, 200);
+        let order: Vec<_> = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.status == 200)
+            .map(|r| r.body["doc_id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(order, vec!["new", "old"]);
+        assert!(old_attempts.len() > 2, "old was retried only once");
+        for attempt in &old_attempts {
+            assert_signed(attempt);
+            assert_eq!(attempt.raw_body, old_attempts[0].raw_body);
+        }
+        assert_eq!(delivered.body["instance_id"], old_instance);
+        assert_eq!(
+            delivered.body["instance_started_at_ms"].as_u64(),
+            Some(old_started_at)
+        );
+        assert!(old_started_at < new_started_at);
+    }
+
     #[tokio::test]
     async fn a_rejecting_receiver_cannot_grow_gap_tracking_without_bound() {
         use std::sync::atomic::AtomicBool;
@@ -2647,9 +2754,6 @@ mod tests {
             assert!(Instant::now() < deadline, "requests never stopped");
         }
         let first_instance = requests.lock().unwrap()[0].body["instance_id"].clone();
-        let first_started_at = requests.lock().unwrap()[0].body["instance_started_at_ms"]
-            .as_u64()
-            .unwrap();
 
         // The receiver recovers. The next write to a discarded doc arrives under a new instance
         // id but without `gap_before`: the unseen id is the only trace of the lost gap.
@@ -2659,13 +2763,6 @@ mod tests {
         let last = seen.last().unwrap();
         assert_eq!((last.status, last.seqs()), (200, vec![4]));
         assert_ne!(last.body["instance_id"], first_instance);
-        assert!(last.body["instance_started_at_ms"].as_u64().unwrap() > first_started_at);
-        // Every batch sent under the first id, retries and empty gap batches included, carried
-        // that id's start time.
-        assert!(seen
-            .iter()
-            .filter(|r| r.body["instance_id"] == first_instance)
-            .all(|r| r.body["instance_started_at_ms"] == first_started_at));
         assert!(!last.gap_before());
         assert_settled(&requests, settled + 1).await;
     }
