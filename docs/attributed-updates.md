@@ -206,9 +206,10 @@ held anywhere in the pipeline is charged an estimate of the most it occupies the
 
 - 4/3 of its size, because it is sent as base64 (while it waits it is held raw, which is less);
 - the lengths of its doc id and of its actor's `user_id` and `writer`;
-- a fixed 256 bytes for the structures around it and its JSON framing.
+- a fixed 320 bytes for the structures around it and its JSON framing (enough to cover a whole
+  batch's envelope when the batch holds only this event).
 
-So a 1-byte edit is charged about 260 bytes and a 1 MiB update about 1.33 MiB, and the budget
+So a 1-byte edit is charged about 325 bytes and a 1 MiB update about 1.33 MiB, and the budget
 tracks real memory whether the receiver is behind on a few large updates or on hours of tiny
 ones.
 
@@ -230,12 +231,12 @@ configured value, plus:
   about 19 MiB (an 8 MiB update and its 10.7 MiB body). One at a time, whatever the
   concurrency setting;
 - empty gap batches in flight, which carry no events and are not charged: at most 4096 of
-  about 150 bytes, 0.6 MiB;
+  about 200 bytes, 0.8 MiB;
 - allocator overhead, about 15% in practice.
 
 So give the container the budget plus about 15% plus 20 MiB, on top of what the server needs
 for its docs: roughly 320 MiB for the default 256 MiB. The default holds about 190 MiB of
-large updates, or about a million small edits. To fit a smaller container, lower the budget; a
+large updates, or about 800,000 small edits. To fit a smaller container, lower the budget; a
 receiver outage then turns into gaps sooner, which costs attribution, not correctness, as long
 as the receiver resyncs (see [Gaps](#gaps)).
 
@@ -711,12 +712,21 @@ So the receiver contract is:
    - Otherwise, if the id is one the receiver has not seen before, it is the newest instance:
      **treat every doc it has received batches for under any older `instance_id` as possibly
      gapped, and resync each of them**, not only the doc in the batch that carried the new id.
-     With one Y-Sweet server these are the docs seen under the previous id. With several
-     servers the receiver cannot tell which id the new one replaced, so it resyncs every doc it
-     knows that it has not yet seen under the new id; resyncing a doc that had no gap is
-     harmless.
+     The set is cumulative: every doc known under **any** older id, not just the immediately
+     previous one, and including docs the receiver first learned of from a late batch of an
+     id that was already superseded. A receiver that keeps only the previous instance's docs
+     misses those. A simple way to keep it right: when a late batch arrives, resync its doc
+     and record the doc under the **current** instance's set, so the next new instance
+     resyncs it too. Resyncing a doc that had no gap is harmless.
    - If the batch's id or the id it is compared with lacks the field (an older server), the
      order is unknown: fall back to arrival order and treat an id not seen before as the newest.
+
+   **This ordering assumes one logical sender per ordering scope**: one Y-Sweet server (one
+   dispatcher) whose instances replace each other. Two independent servers that send to the
+   same receiver are both current at once, and comparing their ids would make the one that
+   started earlier look permanently superseded, so every one of its batches would force a
+   resync. Give each server its own ordering scope (for example its own webhook route, or a
+   scope keyed by which server sent it) and apply this rule within a scope only.
 
    Never decide which id is current from arrival order when both values are present. Within
    one process the value strictly increases with every new id. **Across a restart, or between

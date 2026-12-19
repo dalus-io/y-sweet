@@ -235,8 +235,11 @@ impl Shared {
 
 /// What every event is charged on top of its payload: the structs that hold it while it waits
 /// (the event, its strings' headers, its slot in a queue) or, once its batch is serialized, its
-/// JSON framing (keys, sequence number, timestamp). Either is well under this.
-const EVENT_OVERHEAD_BYTES: usize = 256;
+/// JSON framing (keys, sequence number, timestamp). Either is well under this. It also covers
+/// the batch envelope (`instance_id`, `instance_started_at_ms`, sequence bounds, ...), so that
+/// even a batch of one event, with every number at its longest, fits in that event's charge
+/// (about 310 bytes; see `event_cost_covers_base64_strings_and_a_fixed_overhead`).
+const EVENT_OVERHEAD_BYTES: usize = 320;
 
 /// The memory an event is charged against the budget: an estimate of the most it occupies at
 /// any point in the pipeline. Waiting, it is held raw; in flight, as base64 inside a JSON body
@@ -3353,6 +3356,35 @@ GZuNFD2CfzKu6mHIOnyE
             .to_string()
             .len();
         assert!(batch.body.len() - envelope <= batch.cost);
+
+        // A batch of one event is charged at least its whole body, envelope included, with a
+        // production-length instance id and every number at its longest.
+        let longest = Instance {
+            id: nanoid::nanoid!(),
+            started_at_ms: u64::MAX,
+        };
+        let lone = AttributedUpdate {
+            actor: Some(Actor {
+                user_id: Some(String::new()),
+                writer: Some(String::new()),
+            }),
+            ..event("d", 1)
+        };
+        let mut batch = Batch::default();
+        batch.push(SeqEvent {
+            seq: u64::MAX,
+            cost: event_cost(&lone),
+            actor: lone.actor.clone(),
+            update: lone.update.clone(),
+            occurred_at: lone.occurred_at,
+        });
+        let prepared = prepare(&lone.doc_id, &longest, batch, true);
+        assert!(
+            prepared.body.len() <= prepared.cost,
+            "a {}-byte body charged {}",
+            prepared.body.len(),
+            prepared.cost
+        );
     }
 
     #[test]
@@ -3375,9 +3407,9 @@ GZuNFD2CfzKu6mHIOnyE
         assert_eq!(p.shared.drop_counts(), [0, 1, 0, 0]);
 
         assert_eq!(accepted, budget / cost("doc", 1));
-        // Between 250 and 300 bytes each, so the budget is the memory to within the estimate.
+        // Between 300 and 350 bytes each, so the budget is the memory to within the estimate.
         assert!(
-            (budget / 300..=budget / 250).contains(&accepted),
+            (budget / 350..=budget / 300).contains(&accepted),
             "{accepted}"
         );
         // What an event really holds while it waits: the struct plus its heap blocks.
