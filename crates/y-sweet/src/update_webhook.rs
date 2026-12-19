@@ -21,6 +21,11 @@
 //! and that is never written again gets no batch of its own. The receiver therefore has to treat
 //! a new `instance_id` as "every doc may have a gap", not just the doc in that batch.
 //!
+//! Every batch also carries `instance_started_at_ms`, when its `instance_id` was minted, because
+//! ids do not arrive in the order they were minted: a batch prepared before a reset keeps
+//! retrying under the old id (and old time) after batches under the new one went out. A
+//! receiver orders instances by that time, never by arrival.
+//!
 //! Update bytes, user ids and the signing secret are never logged, at any level.
 
 use axum::body::Bytes;
@@ -381,20 +386,56 @@ impl std::io::Write for ByteCount {
     }
 }
 
+/// The identity batches are sent under: a random id, and when it was minted.
+///
+/// A rotated id can reach the receiver before a batch still retrying under the id it replaced
+/// (see [Batcher::enforce_gap_only_cap]), so arrival order does not say which is newer. The
+/// receiver compares `started_at_ms` instead, so a replacement must never start at or before
+/// the id it replaces, whatever the wall clock does.
+#[derive(Clone, Debug, PartialEq)]
+struct Instance {
+    id: String,
+    /// Wall clock, milliseconds since the Unix epoch.
+    started_at_ms: u64,
+}
+
+impl Instance {
+    /// A new id, started `now`; when it replaces `previous`, started strictly after it even if
+    /// the clock reads the same or went back.
+    fn mint(previous: Option<&Instance>, now: SystemTime) -> Self {
+        let now_ms = u64::try_from(
+            now.duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX);
+        let started_at_ms = match previous {
+            Some(previous) => now_ms.max(previous.started_at_ms.saturating_add(1)),
+            None => now_ms,
+        };
+        Self {
+            id: nanoid::nanoid!(),
+            started_at_ms,
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct Payload<'a> {
     doc_id: &'a str,
     instance_id: &'a str,
+    instance_started_at_ms: u64,
     seq_start: Option<u64>,
     seq_end: Option<u64>,
     gap_before: bool,
     events: Vec<PayloadEvent<'a>>,
 }
 
-fn prepare(doc_id: &str, instance_id: &str, batch: Batch, gap_before: bool) -> PreparedBatch {
+fn prepare(doc_id: &str, instance: &Instance, batch: Batch, gap_before: bool) -> PreparedBatch {
     let payload = Payload {
         doc_id,
-        instance_id,
+        instance_id: &instance.id,
+        instance_started_at_ms: instance.started_at_ms,
         seq_start: batch.seq_start(),
         seq_end: batch.seq_end(),
         gap_before,
@@ -484,7 +525,7 @@ impl DocState {
 struct Batcher {
     config: UpdateWebhookConfig,
     shared: Arc<Shared>,
-    instance_id: String,
+    instance: Instance,
     /// Process-wide, so sequence numbers stay unique when a doc's state is removed and the doc
     /// is written again.
     next_seq: u64,
@@ -509,22 +550,22 @@ enum ShutdownBatch {
 }
 
 impl ShutdownBatch {
-    fn into_prepared(self, doc_id: &str, instance_id: &str) -> Arc<PreparedBatch> {
+    fn into_prepared(self, doc_id: &str, instance: &Instance) -> Arc<PreparedBatch> {
         match self {
             ShutdownBatch::InFlight(prepared) => prepared,
             ShutdownBatch::Queued { batch, gap_before } => {
-                Arc::new(prepare(doc_id, instance_id, batch, gap_before))
+                Arc::new(prepare(doc_id, instance, batch, gap_before))
             }
         }
     }
 }
 
 impl Batcher {
-    fn new(config: UpdateWebhookConfig, shared: Arc<Shared>, instance_id: String) -> Self {
+    fn new(config: UpdateWebhookConfig, shared: Arc<Shared>, instance: Instance) -> Self {
         Self {
             config,
             shared,
-            instance_id,
+            instance,
             next_seq: 1,
             docs: HashMap::new(),
             dirty: HashSet::new(),
@@ -668,8 +709,10 @@ impl Batcher {
     /// the reset, the receiver learns nothing until something is.
     ///
     /// Docs with events open, queued or in flight are kept; their later batches carry the new
-    /// id. Returns the discarded docs that had an (empty) batch in flight, for the dispatcher
-    /// to abort.
+    /// id. A batch already in flight keeps the old id and its start time, and may reach the
+    /// receiver after batches under the new id: the new id's strictly later
+    /// `instance_started_at_ms` is how the receiver tells which one is current. Returns the
+    /// discarded docs that had an (empty) batch in flight, for the dispatcher to abort.
     fn enforce_gap_only_cap(&mut self) -> Vec<String> {
         let gap_only = self
             .docs
@@ -690,10 +733,11 @@ impl Batcher {
             }
             false
         });
-        self.instance_id = nanoid::nanoid!();
+        self.instance = Instance::mint(Some(&self.instance), SystemTime::now());
         tracing::warn!(
             discarded_docs = gap_only,
-            instance_id = %self.instance_id,
+            instance_id = %self.instance.id,
+            instance_started_at_ms = self.instance.started_at_ms,
             "update webhook gap tracking reset"
         );
         in_flight
@@ -760,7 +804,7 @@ impl Batcher {
                 }
                 let prepared = Arc::new(Self::start_delivery(
                     &self.shared,
-                    prepare(&doc_id, &self.instance_id, batch, gap_before),
+                    prepare(&doc_id, &self.instance, batch, gap_before),
                 ));
                 state.in_flight = Some(prepared.clone());
                 startable.push(prepared);
@@ -1293,7 +1337,7 @@ impl Dispatcher {
         }
 
         let delivered = AtomicUsize::new(0);
-        let instance_id = self.batcher.instance_id.clone();
+        let instance = self.batcher.instance.clone();
         // The deliveries that were retrying are gone, so every permit is free again; the cap
         // still applies, inside each attempt.
         let concurrency = self
@@ -1304,13 +1348,13 @@ impl Dispatcher {
         let flush = stream::iter(plan).for_each_concurrent(concurrency, |doc| {
             let deliverer = &self.deliverer;
             let delivered = &delivered;
-            let instance_id = &instance_id;
+            let instance = &instance;
             async move {
                 for batch in doc.batches {
                     if Instant::now() >= deadline {
                         break;
                     }
-                    let batch = batch.into_prepared(&doc.doc_id, instance_id);
+                    let batch = batch.into_prepared(&doc.doc_id, instance);
                     if !deliverer.deliver_once(&batch).await {
                         break;
                     }
@@ -1358,13 +1402,17 @@ pub fn start(
         shared: shared.clone(),
         max_event_bytes: config.max_event_bytes,
     };
-    let instance_id = nanoid::nanoid!();
-    tracing::info!(instance_id = %instance_id, "update webhook dispatcher starting");
+    let instance = Instance::mint(None, SystemTime::now());
+    tracing::info!(
+        instance_id = %instance.id,
+        instance_started_at_ms = instance.started_at_ms,
+        "update webhook dispatcher starting"
+    );
 
     let dispatcher = Dispatcher {
         rx,
         deliverer: Arc::new(Deliverer::new(config.clone())?),
-        batcher: Batcher::new(config, shared, instance_id),
+        batcher: Batcher::new(config, shared, instance),
         cancellation_token,
     };
     let callback: UpdateCallback = Arc::new(move |event: ObservedUpdate<'_>| sink.offer(event));
@@ -1402,6 +1450,16 @@ mod tests {
         event_cost(&event(doc_id, size))
     }
 
+    /// When the test instance `instance-1` started.
+    const STARTED_AT_MS: u64 = 1_794_312_000_000;
+
+    fn test_instance() -> Instance {
+        Instance {
+            id: "instance-1".to_string(),
+            started_at_ms: STARTED_AT_MS,
+        }
+    }
+
     fn body(batch: &PreparedBatch) -> Value {
         serde_json::from_slice(&batch.body).unwrap()
     }
@@ -1436,7 +1494,7 @@ mod tests {
                     max_event_bytes: config.max_event_bytes,
                 },
                 rx,
-                batcher: Batcher::new(config, shared.clone(), "instance-1".to_string()),
+                batcher: Batcher::new(config, shared.clone(), test_instance()),
                 shared,
                 now: Instant::now(),
             }
@@ -1756,6 +1814,7 @@ mod tests {
             serde_json::json!({
                 "doc_id": "doc",
                 "instance_id": "instance-1",
+                "instance_started_at_ms": STARTED_AT_MS,
                 "seq_start": null,
                 "seq_end": null,
                 "gap_before": true,
@@ -1865,6 +1924,7 @@ mod tests {
             serde_json::json!({
                 "doc_id": "doc",
                 "instance_id": "instance-1",
+                "instance_started_at_ms": STARTED_AT_MS,
                 "seq_start": 1,
                 "seq_end": 3,
                 "gap_before": false,
@@ -1915,7 +1975,7 @@ mod tests {
                 let batches = doc
                     .batches
                     .into_iter()
-                    .map(|batch| batch.into_prepared(&doc.doc_id, "instance-1"))
+                    .map(|batch| batch.into_prepared(&doc.doc_id, &test_instance()))
                     .collect();
                 (doc.doc_id, batches)
             })
@@ -1944,12 +2004,15 @@ mod tests {
         });
         let instance_id =
             |batch: &PreparedBatch| body(batch)["instance_id"].as_str().unwrap().to_string();
+        let started_at =
+            |batch: &PreparedBatch| body(batch)["instance_started_at_ms"].as_u64().unwrap();
 
         // A doc with real work, which also lost an update.
         p.emit("real", 10);
         p.emit("real", 10);
         let real_in_flight = p.start_one();
         assert_eq!(instance_id(&real_in_flight), "instance-1");
+        assert_eq!(started_at(&real_in_flight), STARTED_AT_MS);
         p.shared.mark_gapped("real");
 
         // Three docs that hold nothing but a gap flag: at the cap, nothing happens. Their empty
@@ -1962,9 +2025,15 @@ mod tests {
         let empties = p.start();
         assert_eq!(empties.len(), 3);
         assert!(empties.iter().all(|b| b.events == 0 && b.gap_before));
+        assert!(empties.iter().all(|b| started_at(b) == STARTED_AT_MS));
         p.fail(&empties[0]);
         assert_eq!(p.batcher.docs.len(), 4);
-        assert_eq!(p.batcher.instance_id, "instance-1");
+        assert_eq!(p.batcher.instance, test_instance());
+
+        // The clock reads earlier than the current instance's start (it was stepped back), so
+        // the new instance starts one millisecond after the old one, not at the clock's time.
+        let clock_ahead = unix_seconds() * 1000 + 86_400_000;
+        p.batcher.instance.started_at_ms = clock_ahead;
 
         // A fourth pushes it over: every gap-only state goes, whether its flag is waiting (g1),
         // in flight (g2, g3) or new (g4), and the two in flight are handed back to be aborted.
@@ -1977,8 +2046,14 @@ mod tests {
             p.batcher.docs.keys().collect::<Vec<_>>(),
             vec![&"real".to_string()]
         );
-        let rotated = p.batcher.instance_id.clone();
+        let rotated = p.batcher.instance.id.clone();
         assert_ne!(rotated, "instance-1");
+        assert_eq!(p.batcher.instance.started_at_ms, clock_ahead + 1);
+
+        // The batch that was in flight across the reset keeps the old id and the old start
+        // time: its body was fixed when it was prepared, and every retry resends those bytes.
+        assert_eq!(instance_id(&real_in_flight), "instance-1");
+        assert_eq!(started_at(&real_in_flight), STARTED_AT_MS);
 
         // Nothing more is sent for the discarded docs.
         p.advance(WINDOW * 100);
@@ -1990,6 +2065,7 @@ mod tests {
         let next = p.start_one();
         assert_eq!((seqs(&next), next.gap_before), (vec![2], true));
         assert_eq!(instance_id(&next), rotated);
+        assert_eq!(started_at(&next), clock_ahead + 1);
 
         // A discarded doc that is written again carries no gap flag: the new instance id is all
         // that is left of its gap. (One that is never written again gets nothing; see
@@ -1999,6 +2075,24 @@ mod tests {
         let again = p.start_one();
         assert_eq!((seqs(&again), again.gap_before), (vec![3], false));
         assert_eq!(instance_id(&again), rotated);
+        assert_eq!(started_at(&again), clock_ahead + 1);
+    }
+
+    #[test]
+    fn a_minted_instance_starts_strictly_after_the_one_it_replaces() {
+        let at = |millis: u64| UNIX_EPOCH + Duration::from_millis(millis);
+
+        let first = Instance::mint(None, at(5_000));
+        assert_eq!(first.started_at_ms, 5_000);
+
+        // The clock moved on: its reading is used.
+        let later = Instance::mint(Some(&first), at(9_000));
+        assert_eq!(later.started_at_ms, 9_000);
+        assert_ne!(later.id, first.id);
+
+        // The clock reads the same millisecond, or went back: one past the previous start.
+        assert_eq!(Instance::mint(Some(&later), at(9_000)).started_at_ms, 9_001);
+        assert_eq!(Instance::mint(Some(&later), at(1_000)).started_at_ms, 9_001);
     }
 
     #[test]
@@ -2213,6 +2307,10 @@ mod tests {
         assert_eq!(seen[0].body["seq_end"], 2);
         assert!(!seen[0].gap_before());
         assert!(!seen[0].body["instance_id"].as_str().unwrap().is_empty());
+        // When this instance id was minted: at dispatcher start, moments ago, in epoch ms.
+        let started_at = seen[0].body["instance_started_at_ms"].as_u64().unwrap();
+        let age_ms = (unix_seconds() * 1000).abs_diff(started_at);
+        assert!(age_ms <= 5_000, "instance_started_at_ms is {age_ms}ms off");
         assert_settled(&requests, 1).await;
     }
 
@@ -2242,6 +2340,11 @@ mod tests {
         );
         // A retry is the same batch, byte for byte, and nothing was lost.
         assert_eq!(seen[0].raw_body, seen[2].raw_body);
+        let started_at = &seen[0].body["instance_started_at_ms"];
+        assert!(started_at.is_u64());
+        assert!(seen
+            .iter()
+            .all(|r| &r.body["instance_started_at_ms"] == started_at));
         assert!(seen.iter().all(|r| !r.gap_before()));
         seen.iter().for_each(assert_signed);
         assert_settled(&requests, 5).await;
@@ -2272,7 +2375,7 @@ mod tests {
             ..dispatcher_config(dead_url)
         })
         .unwrap();
-        let batch = prepare("doc", "instance-1", Batch::default(), true);
+        let batch = prepare("doc", &test_instance(), Batch::default(), true);
         assert!(matches!(
             deliverer.attempt(&batch).await,
             Attempt::Retryable {
@@ -2544,6 +2647,9 @@ mod tests {
             assert!(Instant::now() < deadline, "requests never stopped");
         }
         let first_instance = requests.lock().unwrap()[0].body["instance_id"].clone();
+        let first_started_at = requests.lock().unwrap()[0].body["instance_started_at_ms"]
+            .as_u64()
+            .unwrap();
 
         // The receiver recovers. The next write to a discarded doc arrives under a new instance
         // id but without `gap_before`: the unseen id is the only trace of the lost gap.
@@ -2553,6 +2659,13 @@ mod tests {
         let last = seen.last().unwrap();
         assert_eq!((last.status, last.seqs()), (200, vec![4]));
         assert_ne!(last.body["instance_id"], first_instance);
+        assert!(last.body["instance_started_at_ms"].as_u64().unwrap() > first_started_at);
+        // Every batch sent under the first id, retries and empty gap batches included, carried
+        // that id's start time.
+        assert!(seen
+            .iter()
+            .filter(|r| r.body["instance_id"] == first_instance)
+            .all(|r| r.body["instance_started_at_ms"] == first_started_at));
         assert!(!last.gap_before());
         assert_settled(&requests, settled + 1).await;
     }
@@ -2921,7 +3034,7 @@ mod tests {
             ..dispatcher_config(url)
         })
         .unwrap();
-        let batch = prepare("doc", "instance-1", Batch::default(), true);
+        let batch = prepare("doc", &test_instance(), Batch::default(), true);
 
         let started = Instant::now();
         assert!(!deliverer.deliver(&batch).await);
@@ -2947,7 +3060,7 @@ mod tests {
             ..test_config()
         })
         .unwrap();
-        let batch = prepare("doc", "instance-1", Batch::default(), true);
+        let batch = prepare("doc", &test_instance(), Batch::default(), true);
 
         // Every slot is taken (by other docs' requests) and never freed.
         let _taken = deliverer.permits.acquire().await.unwrap();
@@ -3085,7 +3198,7 @@ GZuNFD2CfzKu6mHIOnyE
     #[tokio::test]
     async fn a_receiver_behind_a_private_ca_is_trusted_only_with_the_ca_file() {
         let (url, served) = tls_receiver();
-        let batch = prepare("doc", "instance-1", Batch::default(), true);
+        let batch = prepare("doc", &test_instance(), Batch::default(), true);
 
         // Bundled public roots only: the handshake fails, nothing reaches the receiver.
         let without =
@@ -3136,7 +3249,7 @@ GZuNFD2CfzKu6mHIOnyE
             p.advance(WINDOW);
             p.start_one()
         };
-        let envelope = body(&prepare("doc", "instance-1", Batch::default(), false))
+        let envelope = body(&prepare("doc", &test_instance(), Batch::default(), false))
             .to_string()
             .len();
         assert!(batch.body.len() - envelope <= batch.cost);
@@ -3271,7 +3384,10 @@ GZuNFD2CfzKu6mHIOnyE
     #[test]
     fn contract_fixtures_match_what_the_sender_produces() {
         const DOC_ID: &str = "contract-doc";
-        const INSTANCE_ID: &str = "contract-instance";
+        let instance = Instance {
+            id: "contract-instance".to_string(),
+            started_at_ms: 1_794_311_000_000,
+        };
         const CONTRACT_SECRET: &str = "contract-secret";
         const TIMESTAMP: u64 = 1_794_312_000;
 
@@ -3304,8 +3420,8 @@ GZuNFD2CfzKu6mHIOnyE
         ));
         batch.push(event(43, None, &[7, 7], 1_500));
 
-        let batch = prepare(DOC_ID, INSTANCE_ID, batch, true);
-        let empty = prepare(DOC_ID, INSTANCE_ID, Batch::default(), true);
+        let batch = prepare(DOC_ID, &instance, batch, true);
+        let empty = prepare(DOC_ID, &instance, Batch::default(), true);
         let mut signature = serde_json::to_string_pretty(&serde_json::json!({
             "secret": CONTRACT_SECRET,
             "timestamp": TIMESTAMP.to_string(),

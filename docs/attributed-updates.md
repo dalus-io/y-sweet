@@ -570,6 +570,7 @@ endpoint. The user id is not logged, there or anywhere.
 {
   "doc_id": "my-doc",
   "instance_id": "V1StGXR8_Z5jdHi6B-myT",
+  "instance_started_at_ms": 1794312000000,
   "seq_start": 41,
   "seq_end": 42,
   "gap_before": false,
@@ -587,6 +588,14 @@ endpoint. The user id is not logged, there or anywhere.
 
 - `instance_id`: random. It changes on every process start, and can also change while the
   process runs (see [Gaps](#gaps)). Never assume one id per process.
+- `instance_started_at_ms`: when this `instance_id` was minted, as an integer number of
+  milliseconds since the Unix epoch (the server's wall clock). Every batch sent under one id
+  carries the same value, retries and empty gap batches included. Within one process an id
+  that replaces another always has a strictly greater value. **Ids do not arrive in the order
+  they were minted**: a batch prepared before the id changed keeps retrying under the old id
+  and its old time, so the receiver can see an old id for the first time after the new one.
+  Compare instances by this value, never by when their batches arrived. A batch without the
+  field comes from an older server: treat its start time as unknown.
 - `seq`: unique per `instance_id`, increasing within a doc, **not contiguous** within a doc
   (one counter serves all docs). `(instance_id, seq)` is the idempotency key.
 - `seq_start` / `seq_end`: first and last `seq` in `events`; both `null` when `events` is empty.
@@ -688,6 +697,13 @@ So the receiver contract is:
    the previous id. With several servers the receiver cannot tell which id the new one replaced,
    so it resyncs every doc it knows that it has not yet seen under the new id; resyncing a doc
    that had no gap is harmless.
+
+   "Not seen before" is not the same as "newer". To decide which of two ids is the current one
+   (for example, which id's state supersedes the other's), compare their
+   `instance_started_at_ms`, not the order their first batches arrived in: after a reset, a
+   batch still retrying under the old id can arrive after batches under the new one. Its old id
+   is still unseen-before the first time it shows up, but it is the older instance. When either
+   id lacks the field (an older server), its age is unknown.
 
 Resync means: fetch the doc's full state from `GET /d/:doc_id/as-update` and reconcile.
 Attribution for the missed span is lost. Do not try to infer gaps from `seq`; it is not
