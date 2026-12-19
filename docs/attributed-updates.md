@@ -224,8 +224,9 @@ The charge is a bound on what is kept, in each form an update takes:
   body's length when the batch is serialized (this can take the total over the budget by up
   to about 1 KiB per such event).
 - **Empty gap batches** carry no events, so their whole body (about 200 bytes) is charged when
-  their delivery starts, and released when it ends. They start whatever the budget says, so
-  they can take it over (below).
+  their delivery starts, and released when it ends. One starts only while the total stays
+  within the budget plus 256 bytes per doc the gap-only cap allows (4096); one that does not
+  fit keeps its gap flag and waits until something is released (below).
 
 **Worst case.** With the budget full and the receiver down, the pipeline keeps at most the
 configured value, plus:
@@ -233,9 +234,8 @@ configured value, plus:
 - one batch being serialized: its raw and encoded forms coexist for that moment, at most
   about 19 MiB (an 8 MiB update and its 10.7 MiB body). One at a time, whatever the
   concurrency setting;
-- empty gap batches started while the budget is full: charged, but not refused. Only a doc
-  with no events left starts one, and while the budget is full no doc can gain an event, so
-  these are at most the 4096 docs the gap-only cap allows: about 200 bytes each, 0.8 MiB;
+- empty gap batches started while the budget is full: at most 4096 × 256 bytes, 1 MiB, the
+  allowance above;
 - allocator overhead, about 15% in practice.
 
 So give the container the budget plus about 15% plus 20 MiB, on top of what the server needs
