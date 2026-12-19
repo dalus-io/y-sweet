@@ -223,6 +223,9 @@ The charge is a bound on what is kept, in each form an update takes:
   because a `userId`, `writer` or doc id needs JSON escaping, the charge is raised to the
   body's length when the batch is serialized (this can take the total over the budget by up
   to about 1 KiB per such event).
+- **Empty gap batches** carry no events, so their whole body (about 200 bytes) is charged when
+  their delivery starts, and released when it ends. They start whatever the budget says, so
+  they can take it over (below).
 
 **Worst case.** With the budget full and the receiver down, the pipeline keeps at most the
 configured value, plus:
@@ -230,8 +233,9 @@ configured value, plus:
 - one batch being serialized: its raw and encoded forms coexist for that moment, at most
   about 19 MiB (an 8 MiB update and its 10.7 MiB body). One at a time, whatever the
   concurrency setting;
-- empty gap batches in flight, which carry no events and are not charged: at most 4096 of
-  about 200 bytes, 0.8 MiB;
+- empty gap batches started while the budget is full: charged, but not refused. Only a doc
+  with no events left starts one, and while the budget is full no doc can gain an event, so
+  these are at most the 4096 docs the gap-only cap allows: about 200 bytes each, 0.8 MiB;
 - allocator overhead, about 15% in practice.
 
 So give the container the budget plus about 15% plus 20 MiB, on top of what the server needs
@@ -751,6 +755,14 @@ the server restarts and nothing is written or queued anywhere, or the receiver k
 everything), the receiver does not know. A receiver that needs a bound on
 how long a lost update can go unnoticed must also reconcile on its own: for example resync a doc
 when it is next opened, or on a schedule.
+
+A second blind spot is a doc the receiver **has never seen**. If a doc's first updates are lost
+before any batch for it is delivered, and its gap state is then discarded by a reset, its next
+batch arrives under the new id with `gap_before: false`. It is in no doc set the receiver keeps
+(it was never delivered under any id), so rule 2 does not resync it either, and nothing in the
+payload says its history is incomplete. A receiver that needs a doc's complete state must
+therefore bootstrap a doc it sees for the first time from the document itself
+(`GET /d/:doc_id/as-update`), not assume the first batch starts at the doc's beginning.
 
 What causes a gap:
 
