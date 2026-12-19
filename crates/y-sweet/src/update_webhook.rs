@@ -199,14 +199,10 @@ impl Shared {
     }
 
     fn try_reserve(&self, bytes: usize) -> bool {
-        self.try_reserve_within(bytes, self.max_held_bytes)
-    }
-
-    /// Reserves `bytes` if the total stays within `limit`.
-    fn try_reserve_within(&self, bytes: usize, limit: usize) -> bool {
         self.held_bytes
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |held| {
-                held.checked_add(bytes).filter(|total| *total <= limit)
+                held.checked_add(bytes)
+                    .filter(|total| *total <= self.max_held_bytes)
             })
             .is_ok()
     }
@@ -244,11 +240,6 @@ impl Shared {
 /// even a batch of one event, with every number at its longest, fits in that event's charge
 /// (315 bytes; see `event_cost_covers_base64_strings_and_a_fixed_overhead`).
 const EVENT_OVERHEAD_BYTES: usize = 320;
-
-/// How far empty gap batches may take the held total past the budget, per doc the gap-only cap
-/// allows ([UpdateWebhookConfig::max_gap_only_docs]). An empty body is about 200 bytes with a
-/// short doc id.
-const EMPTY_BATCH_ALLOWANCE_BYTES: usize = 256;
 
 /// The memory an event is charged against the budget: an estimate of the most it occupies at
 /// any point in the pipeline. Waiting, it is held raw; in flight, as base64 inside a JSON body
@@ -517,12 +508,8 @@ impl DocState {
     }
 
     /// True for a state that exists only because of the gap flag: no event is open, queued or
-    /// in flight, just the flag or an empty batch carrying it. Such a state holds no events, so
+    /// in flight, just the flag or an empty batch carrying it. Such a state holds no bytes, so
     /// the byte budget does not bound how many there are.
-    ///
-    /// A doc stops counting as soon as an event arrives, even while its empty batch is still in
-    /// flight. Empty batches are therefore bounded by bytes instead: each is charged its body,
-    /// and starts only within the budget plus a fixed allowance ([Batcher::take_startable]).
     fn holds_no_events(&self) -> bool {
         self.open.is_none()
             && self.queue.iter().all(|batch| batch.events.is_empty())
@@ -530,6 +517,20 @@ impl DocState {
                 .in_flight
                 .as_ref()
                 .is_none_or(|batch| batch.events == 0)
+    }
+
+    /// True for a state the gap-only cap counts: one that holds no events, or whose empty gap
+    /// batch is still in flight, even with events queued behind it. Every empty batch that
+    /// exists belongs to such a state, so the cap bounds how many there are; empty batches are
+    /// not charged against the byte budget. Were a doc to stop counting the moment an event
+    /// arrived, its empty batch could stay in flight, retrying, for minutes while another
+    /// cap's worth started.
+    fn counts_toward_gap_only_cap(&self) -> bool {
+        self.holds_no_events()
+            || self
+                .in_flight
+                .as_ref()
+                .is_some_and(|batch| batch.events == 0)
     }
 
     fn is_idle(&self) -> bool {
@@ -714,7 +715,8 @@ impl Batcher {
         self.reported_drops = counts;
     }
 
-    /// Bounds the states that hold nothing but a gap flag.
+    /// Bounds the states that hold nothing but a gap flag, and with them the empty gap batches
+    /// (see [DocState::counts_toward_gap_only_cap]).
     ///
     /// Such a state lives until a batch carrying its flag is acked, which never happens while
     /// the receiver rejects everything: each doc written during the outage would keep a state,
@@ -729,34 +731,42 @@ impl Batcher {
     /// it is acked), the receiver learns nothing.
     ///
     /// Docs with events open, queued or in flight are kept; their later batches carry the new
-    /// id. A batch already in flight keeps the old id and its start time, and may reach the
+    /// id. One whose empty gap batch is in flight, with events behind it, has that delivery
+    /// aborted and its gap flag raised again, so its next batch carries `gap_before`. Any other
+    /// batch already in flight keeps the old id and its start time, and may reach the
     /// receiver after batches under the new id: the new id's strictly later
     /// `instance_started_at_ms` is how the receiver tells which one is current (and it resyncs
-    /// the late batch's doc). Returns the
-    /// discarded docs that had an (empty) batch in flight, for the dispatcher to abort.
-    fn enforce_gap_only_cap(&mut self) -> Vec<String> {
+    /// the late batch's doc). Returns the docs whose (empty) batch in flight the dispatcher must
+    /// abort.
+    fn enforce_gap_only_cap(&mut self, now: Instant) -> Vec<String> {
         let gap_only = self
             .docs
             .values()
-            .filter(|state| state.holds_no_events())
+            .filter(|state| state.counts_toward_gap_only_cap())
             .count();
         if gap_only <= self.config.max_gap_only_docs {
             return Vec::new();
         }
 
         let mut in_flight = Vec::new();
-        let shared = &self.shared;
+        let dirty = &mut self.dirty;
         self.docs.retain(|doc_id, state| {
-            if !state.holds_no_events() {
-                return true;
+            if state.holds_no_events() {
+                if state.in_flight.is_some() {
+                    in_flight.push(doc_id.clone());
+                }
+                return false;
             }
-            if let Some(batch) = &state.in_flight {
-                // The dispatcher aborts it without calling `finish`, so its charge is
-                // released here.
-                shared.release(batch.cost);
+            if state.counts_toward_gap_only_cap() {
+                // Events wait behind an empty gap batch in flight. The batch is aborted, so
+                // nothing counts after the reset, and the doc's gap flag is raised again to
+                // ride on its next batch, which is now free to start.
+                state.in_flight = None;
+                state.mark_gap(now);
+                dirty.insert(doc_id.clone());
                 in_flight.push(doc_id.clone());
             }
-            false
+            true
         });
         self.instance = Instance::mint(Some(&self.instance), SystemTime::now());
         tracing::warn!(
@@ -775,7 +785,7 @@ impl Batcher {
     fn tick(&mut self, now: Instant) -> Vec<String> {
         self.report_drops();
         self.absorb_gapped(now);
-        let aborted = self.enforce_gap_only_cap();
+        let aborted = self.enforce_gap_only_cap(now);
 
         for (doc_id, state) in self.docs.iter_mut() {
             let mut changed = false;
@@ -812,17 +822,6 @@ impl Batcher {
         // A gap raised since the last tick belongs on the batch that starts now, not a later one.
         self.absorb_gapped(now);
 
-        // An empty gap batch starts only while the held total stays within the budget plus a
-        // fixed allowance. The gap-only cap alone does not bound them: an event can have
-        // reserved its bytes and still be in the channel when a doc's empty batch starts, and
-        // once it is taken in the doc no longer counts toward the cap, so another cap's worth
-        // could start with the budget full. One that does not fit waits for a later call.
-        let empty_limit = self.shared.max_held_bytes.saturating_add(
-            self.config
-                .max_gap_only_docs
-                .saturating_mul(EMPTY_BATCH_ALLOWANCE_BYTES),
-        );
-        let mut deferred = Vec::new();
         let mut startable = Vec::new();
         for doc_id in std::mem::take(&mut self.dirty) {
             let Some(state) = self.docs.get_mut(&doc_id) else {
@@ -832,33 +831,16 @@ impl Batcher {
                 continue;
             }
             while let Some(batch) = state.queue.pop_front() {
-                let gap_since = state.gap_since.take();
-                let gap_before = gap_since.is_some();
-                let empty = batch.events.is_empty();
-                if empty && !gap_before {
+                let gap_before = state.gap_since.take().is_some();
+                if batch.events.is_empty() && !gap_before {
                     // An empty batch exists only to carry the gap flag, and an earlier batch
                     // already took it.
                     continue;
                 }
-                let prepared = prepare(&doc_id, &self.instance, batch, gap_before);
-                let prepared = if empty {
-                    if !self
-                        .shared
-                        .try_reserve_within(prepared.body.len(), empty_limit)
-                    {
-                        state.queue.push_front(Batch::default());
-                        state.gap_since = gap_since;
-                        deferred.push(doc_id.clone());
-                        break;
-                    }
-                    PreparedBatch {
-                        cost: prepared.body.len(),
-                        ..prepared
-                    }
-                } else {
-                    Self::start_delivery(&self.shared, prepared)
-                };
-                let prepared = Arc::new(prepared);
+                let prepared = Arc::new(Self::start_delivery(
+                    &self.shared,
+                    prepare(&doc_id, &self.instance, batch, gap_before),
+                ));
                 state.in_flight = Some(prepared.clone());
                 startable.push(prepared);
                 break;
@@ -867,7 +849,6 @@ impl Batcher {
                 self.docs.remove(&doc_id);
             }
         }
-        self.dirty.extend(deferred);
         startable
     }
 
@@ -879,14 +860,14 @@ impl Batcher {
     /// charged now, over the budget if need be: the memory is in use either way, and counting
     /// it is what makes the observers hold back.
     ///
-    /// An empty gap batch is charged its whole body instead, and only within a limit (see
-    /// [Batcher::take_startable]). It cannot be left uncharged: the gap-only cap
-    /// ([Batcher::enforce_gap_only_cap]) stops counting a doc once an event arrives for it,
-    /// while its empty batch may stay in flight, retrying, for minutes.
+    /// An empty gap batch is exempt. It carries no events, and how many of those there can be
+    /// is bounded on its own (see [Batcher::enforce_gap_only_cap]).
     fn start_delivery(shared: &Shared, mut batch: PreparedBatch) -> PreparedBatch {
-        let uncharged = batch.body.len().saturating_sub(batch.cost);
-        shared.charge(uncharged);
-        batch.cost += uncharged;
+        if batch.events > 0 {
+            let uncharged = batch.body.len().saturating_sub(batch.cost);
+            shared.charge(uncharged);
+            batch.cost += uncharged;
+        }
         batch
     }
 
@@ -1329,8 +1310,8 @@ impl Dispatcher {
                     }
                 }
                 _ = ticker.tick() => {
-                    // Deliveries of discarded gap-only docs stop here (their charges were
-                    // released when they were discarded).
+                    // Deliveries of discarded gap-only docs stop here, so the number of empty
+                    // batches in flight stays within the gap-only cap.
                     for doc_id in self.batcher.tick(Instant::now()) {
                         if let Some(handle) = abort_handles.remove(&doc_id) {
                             handle.abort();
@@ -2100,12 +2081,6 @@ mod tests {
             p.batcher.docs.keys().collect::<Vec<_>>(),
             vec![&"real".to_string()]
         );
-        // The discarded empty batches' charges were released with them; what is left is the
-        // real doc's batch in flight and its second event.
-        assert_eq!(
-            p.shared.held_bytes(),
-            real_in_flight.cost + cost("real", 10)
-        );
         let rotated = p.batcher.instance.id.clone();
         assert_ne!(rotated, "instance-1");
         assert_eq!(p.batcher.instance.started_at_ms, clock_ahead + 1);
@@ -2156,116 +2131,70 @@ mod tests {
     }
 
     #[test]
-    fn empty_gap_batches_in_flight_are_charged_until_they_end() {
+    fn an_empty_batch_in_flight_counts_toward_the_cap_with_events_behind_it() {
         let mut p = Pipeline::new(UpdateWebhookConfig {
             max_gap_only_docs: 2,
             ..test_config()
         });
-        let in_flight_cost = |p: &Pipeline| -> usize {
-            p.batcher
-                .docs
-                .values()
-                .filter_map(|state| state.in_flight.as_ref().map(|batch| batch.cost))
-                .sum()
-        };
 
-        // Two gap-only docs, at the cap: their empty batches go out, each charged its body.
+        // Two gap-only docs, at the cap; their empty batches go out.
         for doc_id in ["g1", "g2"] {
             p.shared.mark_gapped(doc_id);
         }
         p.advance(Duration::ZERO);
         p.advance(WINDOW);
-        let first = p.start();
-        assert_eq!(first.len(), 2);
-        assert!(first
-            .iter()
-            .all(|b| b.events == 0 && b.cost == b.body.len()));
-        assert_eq!(p.shared.held_bytes(), in_flight_cost(&p));
+        let empties = p.start();
+        assert_eq!(empties.len(), 2);
+        assert!(empties.iter().all(|b| b.events == 0 && b.gap_before));
 
-        // An edit to each takes them out of the gap-only count while their empty batches are
-        // still in flight, so two more gap-only docs fit under the cap without a reset. All
-        // four empty bodies are held, and all four are charged.
+        // An edit to each queues behind its empty batch. They still count.
         p.emit("g1", 10);
         p.emit("g2", 10);
-        for doc_id in ["g3", "g4"] {
-            p.shared.mark_gapped(doc_id);
-        }
-        p.advance(Duration::ZERO);
         p.advance(WINDOW);
-        let second: Vec<_> = p.start().into_iter().filter(|b| b.events == 0).collect();
-        assert_eq!(second.len(), 2);
-        assert_eq!(p.batcher.instance, test_instance(), "no reset happened");
-        let edits = 2 * cost("g1", 10);
-        assert_eq!(p.shared.held_bytes(), in_flight_cost(&p) + edits);
-        let empties: usize = first.iter().chain(&second).map(|b| b.body.len()).sum();
-        assert_eq!(in_flight_cost(&p), empties);
+        assert!(p.start().is_empty());
+        assert_eq!(p.batcher.instance, test_instance());
 
-        // Each charge is released when its delivery ends.
-        for batch in first.iter().chain(&second) {
-            p.fail(batch);
-        }
-        assert_eq!(p.shared.held_bytes(), edits);
+        // So one more gap-only doc is over the cap: gap tracking resets. g3 is discarded; g1 and
+        // g2 keep their events, their empty batches are handed back to be aborted, and their
+        // gap flags ride on the batches that now start, under the new id.
+        p.shared.mark_gapped("g3");
+        p.now += Duration::from_millis(1);
+        let mut aborted = p.batcher.tick(p.now);
+        aborted.sort();
+        assert_eq!(aborted, vec!["g1".to_string(), "g2".to_string()]);
+        assert_ne!(p.batcher.instance, test_instance());
+        assert!(!p.batcher.docs.contains_key("g3"));
+        let next = p.start();
+        assert_eq!(next.len(), 2);
+        assert!(next.iter().all(|b| b.events == 1 && b.gap_before));
+        let instance_id = |b: &PreparedBatch| body(b)["instance_id"].clone();
+        assert!(next.iter().all(|b| instance_id(b) == p.batcher.instance.id));
     }
 
     #[test]
-    fn empty_gap_batches_cannot_take_a_full_budget_past_its_allowance() {
-        // Room for exactly four one-byte events.
-        let budget = 4 * cost("g1", 1);
+    fn an_event_behind_an_empty_batch_is_sent_when_the_budget_is_full() {
+        // A long doc id and a budget that one tiny event fills: the empty batch is not charged,
+        // so it neither waits for room nor holds back the event behind it.
+        let doc_id = "d".repeat(512);
         let mut p = Pipeline::new(UpdateWebhookConfig {
-            max_held_bytes: budget,
-            max_gap_only_docs: 4,
+            max_held_bytes: cost(&doc_id, 1),
             ..test_config()
         });
-        let limit = budget + 4 * EMPTY_BATCH_ALLOWANCE_BYTES;
-
-        // Four gapped docs each get an event that reserves its bytes but is still in the
-        // channel when the timer starts their empty gap batches.
-        let first = ["g1", "g2", "g3", "g4"];
-        for doc_id in first {
-            p.shared.mark_gapped(doc_id);
-            p.offer(doc_id, 1);
-        }
+        p.shared.mark_gapped(&doc_id);
+        p.offer(&doc_id, 1); // reserved, still in the channel
+        assert_eq!(p.shared.held_bytes(), cost(&doc_id, 1));
         p.advance(Duration::ZERO);
         p.advance(WINDOW);
-        let first_wave = p.start();
-        assert_eq!(first_wave.len(), 4);
-        assert!(first_wave.iter().all(|b| b.events == 0));
-        // Now the events are taken in: the four docs leave the gap-only count, with their
-        // empty batches still in flight and the budget full.
+        let empty = p.start_one();
+        assert!(empty.events == 0 && empty.gap_before);
         p.pump();
-        assert!(p.shared.held_bytes() > budget);
 
-        // Four more gap-only docs, within the cap. Not all of their empty batches fit.
-        let second = ["h1", "h2", "h3", "h4"];
-        for doc_id in second {
-            p.shared.mark_gapped(doc_id);
-        }
-        p.advance(Duration::ZERO);
+        p.ack(&empty);
         p.advance(WINDOW);
-        let second_wave: Vec<_> = p.start().into_iter().filter(|b| b.events == 0).collect();
-        assert!(
-            p.shared.held_bytes() <= limit,
-            "{} held, limit {limit}",
-            p.shared.held_bytes()
-        );
-        assert!(
-            second_wave.len() < second.len(),
-            "every empty batch started"
-        );
-        assert_eq!(p.batcher.instance, test_instance(), "no reset happened");
-
-        // A waiting one keeps its gap flag and starts once there is room.
-        let waiting = second
-            .iter()
-            .find(|doc_id| second_wave.iter().all(|b| &b.doc_id != *doc_id))
-            .unwrap();
-        assert!(p.batcher.docs[*waiting].gap_since.is_some());
-        p.ack(&first_wave[0]);
-        let later = p.start();
-        assert!(later
-            .iter()
-            .any(|b| &b.doc_id == waiting && b.events == 0 && b.gap_before));
-        assert!(p.shared.held_bytes() <= limit);
+        let event = p.start_one();
+        assert_eq!((event.events, event.gap_before), (1, false));
+        p.ack(&event);
+        assert_eq!(p.shared.held_bytes(), 0);
     }
 
     #[test]

@@ -223,10 +223,6 @@ The charge is a bound on what is kept, in each form an update takes:
   because a `userId`, `writer` or doc id needs JSON escaping, the charge is raised to the
   body's length when the batch is serialized (this can take the total over the budget by up
   to about 1 KiB per such event).
-- **Empty gap batches** carry no events, so their whole body (about 200 bytes) is charged when
-  their delivery starts, and released when it ends. One starts only while the total stays
-  within the budget plus 256 bytes per doc the gap-only cap allows (4096); one that does not
-  fit keeps its gap flag and waits until something is released (below).
 
 **Worst case.** With the budget full and the receiver down, the pipeline keeps at most the
 configured value, plus:
@@ -234,8 +230,11 @@ configured value, plus:
 - one batch being serialized: its raw and encoded forms coexist for that moment, at most
   about 19 MiB (an 8 MiB update and its 10.7 MiB body). One at a time, whatever the
   concurrency setting;
-- empty gap batches started while the budget is full: at most 4096 × 256 bytes, 1 MiB, the
-  allowance above;
+- empty gap batches, which carry no events and are not charged: at most 4096 (the gap-only
+  cap below counts every doc with one waiting or in flight). Each body is about 160 bytes plus
+  the doc id as JSON, so about 0.8 MiB with short doc ids, 4096 × (160 + doc id length) in
+  general. The shutdown flush adds at most one more per concurrent delivery while it runs,
+  because it serializes each batch only as it sends it;
 - allocator overhead, about 15% in practice.
 
 So give the container the budget plus about 15% plus 20 MiB, on top of what the server needs
@@ -782,8 +781,10 @@ server keeps trying with the retry backoff (up to one attempt per 30 s per gappe
 is acknowledged, or until the process stops or resets its gap tracking.
 
 That bookkeeping is bounded. While the receiver rejects everything, every doc that is written
-ends up remembered as "gapped, nothing else to send". Once more than 4096 docs are in that state
-the server forgets all of them, aborts their empty-batch deliveries, and switches to a fresh
+ends up remembered as "gapped, nothing else to send". A doc whose empty gap batch is still in
+flight stays in that count even after new updates queue behind it. Once more than 4096 docs are
+in that state the server forgets the ones with nothing else to send, aborts every empty-batch
+delivery, and switches to a fresh
 `instance_id`, with a strictly greater `instance_started_at_ms`, for every batch it prepares
 from then on. A batch already prepared and being retried (a doc with real updates in flight)
 keeps the old id and the old `instance_started_at_ms`, and can be delivered after batches of
@@ -791,8 +792,8 @@ the new id; rule 2 above tells it apart by the timestamp and resyncs its doc. **
 docs**: none of them gets `gap_before: true` or an empty gap batch afterwards. What is left is the
 new `instance_id` on the next newly prepared batch for any doc, which is why rule 2 above says to resync
 every doc, not just the one in that batch. `seq` keeps counting across the switch. Docs with
-updates still waiting keep their state and their own `gap_before`; their later batches carry the
-new id. The server logs `update webhook gap tracking reset` when this happens.
+updates still waiting keep their state and their own `gap_before` (a doc whose empty batch was
+aborted gets the flag back on its next batch); their later batches carry the new id. The server logs `update webhook gap tracking reset` when this happens.
 
 The receiver must therefore accept: an empty `events` array, `null` sequence bounds, `actor: null`,
 an `instance_id` it has never seen, batches (first or later) from an id older than one it already
