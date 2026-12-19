@@ -701,7 +701,11 @@ Where `gap_before` lands: on the **next batch for that doc whose delivery starts
 records the loss**, whatever that batch is. A batch whose delivery had already started (prepared
 earlier) does not carry it, and may still be acknowledged with `gap_before: false` after the loss;
 the flag comes on the batch after it. If the doc has later updates, the flag rides on the batch
-carrying them (its own events were not lost; the loss was before them). If it has nothing else to send, the server sends an **empty
+carrying them. The flag says only that this doc lost something; it says nothing about **where**
+among the events: the lost update may be older or newer than events in the very batch that
+carries the flag (two updates wait in the channel, a third overflows it, and the first two then
+go out together with `gap_before: true`). Treat it as "resync this doc", never as "the events
+in this batch follow the gap". If the doc has nothing else to send, the server sends an **empty
 batch** (`"events": []`) just to carry the flag, after one batch window (below). Either way the
 flag rides on exactly one acknowledged batch; if that batch is rejected or dropped, the flag moves
 on to the next one.
@@ -784,8 +788,8 @@ receiver learns of the gap without waiting for the next edit. If that batch is r
 server keeps trying with the retry backoff (up to one attempt per 30 s per gapped doc) until one
 is acknowledged, or until the process stops or resets its gap tracking.
 
-That bookkeeping is bounded. While the receiver rejects everything, every doc that is written
-ends up remembered as "gapped, nothing else to send". A doc whose empty gap batch is still in
+That bookkeeping is bounded. While the receiver rejects everything, or the server keeps
+dropping updates (budget, oversize, channel overflow), every doc that loses one ends up remembered as "gapped, nothing else to send". A doc whose empty gap batch is still in
 flight stays in that count even after new updates queue behind it. Once more than 4096 docs are
 in that state the server forgets the ones with nothing else to send, aborts every empty-batch
 delivery (freeing their bodies), and switches to a fresh
@@ -796,8 +800,12 @@ the new id; rule 2 above tells it apart by the timestamp and resyncs its doc. **
 docs**: none of them gets `gap_before: true` or an empty gap batch afterwards. What is left is the
 new `instance_id` on the next newly prepared batch for any doc, which is why rule 2 above says to resync
 every doc, not just the one in that batch. `seq` keeps counting across the switch. Docs with
-updates still waiting keep their state and their own `gap_before` (a doc whose empty batch was
-aborted gets the flag back on its next batch); their later batches carry the new id. The server logs `update webhook gap tracking reset` when this happens.
+updates the dispatcher already holds (open, queued or in flight) keep their state and their own
+`gap_before` (a doc whose empty batch was aborted gets the flag back on its next batch); their
+later batches carry the new id. That covers only updates the dispatcher had taken in by then.
+An update still in its input channel at the reset does not count: if its doc had nothing else,
+the doc is forgotten with the rest, and the batch that update later goes out in carries the new
+id with `gap_before: false`. For that doc too, the new id is the signal (rule 2). The server logs `update webhook gap tracking reset` when this happens.
 
 The receiver must therefore accept: an empty `events` array, `null` sequence bounds, `actor: null`,
 an `instance_id` it has never seen, batches (first or later) from an id older than one it already
@@ -939,8 +947,14 @@ What to watch:
   `reason=status` points at the receiver (check the `status`: `401` is a secret mismatch, `413` a
   body limit below 12 MiB). `reason=budget` or `channel_full` means the receiver has been down or
   slow long enough to fill the server's memory bound; `held_bytes` shows how full it is.
-  `update webhook gap tracking reset` means the receiver has been rejecting batches for more than
-  4096 docs. Its two counts differ: `discarded_docs` are docs the server forgot, whose per-doc
+  `update webhook gap tracking reset` means more than 4096 docs were waiting to report a gap
+  with nothing else to send, which is more than the server tracks. It does not by itself mean
+  the receiver rejected them: the server's own drops fill the same count. Look at what came
+  before it: `update webhook batch dropped` with `reason=status` (the receiver rejected
+  batches), `reason=retry_age` (it was unreachable for 10 minutes) or `reason=queue_overflow`,
+  and the `oversize`, `budget` and `channel_full` counts on `update webhook events dropped`
+  (updates the server dropped itself; `held_bytes` shows how full the budget was). Its two
+  counts differ: `discarded_docs` are docs the server forgot, whose per-doc
   gap signals are **gone for good**, so only the new `instance_id` tells the receiver to resync
   them (rule 2 under [Gaps](#gaps)); `aborted_kept_docs` are docs kept for their waiting
   updates, which lost only an empty gap batch: their gap flag is kept and rides on their next
