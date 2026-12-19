@@ -596,8 +596,9 @@ endpoint. The user id is not logged, there or anywhere.
   see an old id for the first time after the new one. Order instances by this value, never by
   when their batches arrived. The value is guaranteed to increase only **within one process**:
   an id that replaces another in the same process always has a strictly greater value, even if
-  the clock stood still or went back. Across a restart, or between two servers, it is only as
-  good as their wall clocks. A batch without the field comes from an older server: its start
+  the clock stood still or went back. Across a restart, or between two servers, it relies on
+  their wall clocks and nothing else (see the limit under rule 2 in [Gaps](#gaps)). A batch
+  without the field comes from an older server: its start
   time is unknown (see rule 2 under [Gaps](#gaps)).
 - `seq`: unique per `instance_id`, increasing within a doc, **not contiguous** within a doc
   (one counter serves all docs). `(instance_id, seq)` is the idempotency key.
@@ -684,10 +685,11 @@ lost with everything else. There are two signals, and they mean different things
   or a reset of its gap tracking (below). It may have lost gaps for **any** doc, not just the
   one in this batch. A doc whose gap was lost is not told about it separately, and if it is
   never written again it gets no batch at all.
-- **An `instance_id` the receiver has not seen before, that is older than one it already
-  knows**, is a late batch: it was prepared before a reset and kept being retried under the
-  old id while batches of the new id went out. It does not mean a new loss, and the newer id
-  stays the current one.
+- **A batch whose `instance_id` is older than another id the receiver already knows** (by
+  `instance_started_at_ms`), whether or not that older id was seen before, is a late batch: it
+  was prepared before a reset and kept being retried under the old id while batches of the new
+  id went out. The newer id stays the current one, but the late batch's doc still needs a
+  resync (rule 2).
 
 Where `gap_before` lands: on the **first batch delivered for that doc after the loss**, whatever
 that batch is. If the doc has later updates, that is the batch carrying them (its own events were
@@ -699,32 +701,44 @@ on to the next one.
 So the receiver contract is:
 
 1. On `gap_before: true`, resync that doc.
-2. **On an `instance_id` it has not seen before, compare its `instance_started_at_ms` with
-   the ids it already knows:**
-   - If a known, live id has a **greater** value, the newcomer is **stale**: a late batch from
-     before a reset. Keep the newer id as current and resync the docs in the stale batch (its
-     updates are older than what the newer instance may already have sent).
-   - Otherwise the newcomer is the newest instance: **treat every doc it has received batches
-     for under any older `instance_id` as possibly gapped, and resync each of them**, not only
-     the doc in the batch that carried the new id. With one Y-Sweet server these are the docs
-     seen under the previous id. With several servers the receiver cannot tell which id the new
-     one replaced, so it resyncs every doc it knows that it has not yet seen under the new id;
-     resyncing a doc that had no gap is harmless.
-   - If the newcomer or the id it is compared with lacks the field (an older server), the
-     order is unknown: fall back to arrival order and treat the newcomer as the newest.
+2. **On every batch (not only the first one of an id), compare its `instance_started_at_ms`
+   with the ids the receiver already knows:**
+   - If a known, live id has a **greater** value, the batch's id is **superseded**: the batch
+     is a late one from before a reset. Keep the newer id as current and **resync this batch's
+     doc**. Do this for every non-duplicate batch from a superseded id, not only the first one
+     seen: the old id can have had batches in flight for several docs, each of which arrives
+     late on its own and each of whose docs needs its own resync.
+   - Otherwise, if the id is one the receiver has not seen before, it is the newest instance:
+     **treat every doc it has received batches for under any older `instance_id` as possibly
+     gapped, and resync each of them**, not only the doc in the batch that carried the new id.
+     With one Y-Sweet server these are the docs seen under the previous id. With several
+     servers the receiver cannot tell which id the new one replaced, so it resyncs every doc it
+     knows that it has not yet seen under the new id; resyncing a doc that had no gap is
+     harmless.
+   - If the batch's id or the id it is compared with lacks the field (an older server), the
+     order is unknown: fall back to arrival order and treat an id not seen before as the newest.
 
    Never decide which id is current from arrival order when both values are present. Within
-   one process the value strictly increases with every new id; across a restart or between
-   servers it rests on their wall clocks.
+   one process the value strictly increases with every new id. **Across a restart, or between
+   servers, it relies on wall clocks only.** If the clock steps back across a restart, the
+   restarted server's new id can carry a smaller value than the id it replaced, and the
+   receiver classifies it as superseded. Because a superseded batch still resyncs its own doc,
+   that costs a resync of each doc the new instance sends a batch for, which is the right doc.
+   What it does not do is resync the docs known under the id the receiver wrongly believes is
+   newer: gaps the restart lost for those docs go unnoticed until the receiver reconciles them
+   some other way (below). That is the limit of ordering by wall clock.
 
 Resync means: fetch the doc's full state from `GET /d/:doc_id/as-update` and reconcile.
 Attribution for the missed span is lost. Do not try to infer gaps from `seq`; it is not
 contiguous.
 
-Even with that contract one blind spot remains: the new `instance_id` arrives only with the next
-batch the server prepares, for any doc (a batch prepared before the reset still carries the old
-one). If the server restarts (or resets) and then nothing is
-written anywhere, the receiver hears nothing until something is. A receiver that needs a bound on
+Even with that contract one blind spot remains: the receiver learns of a restart or reset only
+when a batch **prepared under the new `instance_id`** is delivered, for any doc. A batch
+prepared before the reset still carries the old id. A new write is not the only source of such
+a batch: one already queued is prepared under the new id once the batch ahead of it for that
+doc is acknowledged. But until some batch prepared under the new id is delivered (for example,
+the server restarts and nothing is written or queued anywhere, or the receiver keeps rejecting
+everything), the receiver does not know. A receiver that needs a bound on
 how long a lost update can go unnoticed must also reconcile on its own: for example resync a doc
 when it is next opened, or on a schedule.
 
@@ -751,7 +765,7 @@ the server forgets all of them, aborts their empty-batch deliveries, and switche
 `instance_id`, with a strictly greater `instance_started_at_ms`, for every batch it prepares
 from then on. A batch already prepared and being retried (a doc with real updates in flight)
 keeps the old id and the old `instance_started_at_ms`, and can be delivered after batches of
-the new id; rule 2 above tells it apart by the timestamp. **This drops the per-doc gap signal for those
+the new id; rule 2 above tells it apart by the timestamp and resyncs its doc. **This drops the per-doc gap signal for those
 docs**: none of them gets `gap_before: true` or an empty gap batch afterwards. What is left is the
 new `instance_id` on the next newly prepared batch for any doc, which is why rule 2 above says to resync
 every doc, not just the one in that batch. `seq` keeps counting across the switch. Docs with
@@ -759,8 +773,8 @@ updates still waiting keep their state and their own `gap_before`; their later b
 new id. The server logs `update webhook gap tracking reset` when this happens.
 
 The receiver must therefore accept: an empty `events` array, `null` sequence bounds, `actor: null`,
-an `instance_id` it has never seen, including one older than an id it already knows, and a batch
-without `instance_started_at_ms`.
+an `instance_id` it has never seen, batches (first or later) from an id older than one it already
+knows, and a batch without `instance_started_at_ms`.
 
 ### Shutdown
 

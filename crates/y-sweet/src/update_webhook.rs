@@ -25,8 +25,9 @@
 //! Every batch also carries `instance_started_at_ms`, when its `instance_id` was minted, because
 //! ids do not arrive in the order they were minted: a batch prepared before a reset keeps
 //! retrying under the old id (and old time), and can be delivered after batches of the new one.
-//! A receiver orders instances by that time, never by arrival. It strictly increases only
-//! within one process; across restarts it rests on the wall clock.
+//! A receiver orders instances by that time, never by arrival, and resyncs the doc of every
+//! batch from a superseded id. It strictly increases only within one process; across restarts it
+//! relies on the wall clock alone.
 //!
 //! Update bytes, user ids and the signing secret are never logged, at any level.
 
@@ -707,13 +708,15 @@ impl Batcher {
     /// This loses information on purpose: a discarded doc is never sent its own gap signal. What
     /// remains is the new `instance_id` on the next batch prepared for any doc, and by the payload
     /// contract a receiver that sees a newer `instance_id` for the first time must resync every
-    /// doc it knew under earlier ids, not only the doc in that batch. If nothing at all is sent after
-    /// the reset, the receiver learns nothing until something is.
+    /// doc it knew under earlier ids, not only the doc in that batch. Until a batch prepared
+    /// under the new id is delivered (from a new write, or a queued batch once the one ahead of
+    /// it is acked), the receiver learns nothing.
     ///
     /// Docs with events open, queued or in flight are kept; their later batches carry the new
     /// id. A batch already in flight keeps the old id and its start time, and may reach the
     /// receiver after batches under the new id: the new id's strictly later
-    /// `instance_started_at_ms` is how the receiver tells which one is current. Returns the
+    /// `instance_started_at_ms` is how the receiver tells which one is current (and it resyncs
+    /// the late batch's doc). Returns the
     /// discarded docs that had an (empty) batch in flight, for the dispatcher to abort.
     fn enforce_gap_only_cap(&mut self) -> Vec<String> {
         let gap_only = self
