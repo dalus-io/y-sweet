@@ -519,14 +519,18 @@ impl DocState {
                 .is_none_or(|batch| batch.events == 0)
     }
 
-    /// True for a state the gap-only cap counts: one that holds no events, or whose empty gap
-    /// batch is still in flight, even with events queued behind it. Every empty batch that
-    /// exists belongs to such a state, so the cap bounds how many there are; empty batches are
-    /// not charged against the byte budget. Were a doc to stop counting the moment an event
+    /// True for a state the gap-only cap counts: one that holds no events, or has an empty gap
+    /// batch queued or in flight, even with events behind it. Every empty batch that exists
+    /// belongs to such a state, so the cap bounds how many there are; empty batches are not
+    /// charged against the byte budget. Were a doc to stop counting the moment an event
     /// arrived, its empty batch could stay in flight, retrying, for minutes while another
     /// cap's worth started.
     fn counts_toward_gap_only_cap(&self) -> bool {
-        self.holds_no_events()
+        self.holds_no_events() || self.has_empty_batch()
+    }
+
+    fn has_empty_batch(&self) -> bool {
+        self.queue.iter().any(|batch| batch.events.is_empty())
             || self
                 .in_flight
                 .as_ref()
@@ -749,28 +753,40 @@ impl Batcher {
         }
 
         let mut in_flight = Vec::new();
+        let mut discarded = 0usize;
+        let mut kept = 0usize;
         let dirty = &mut self.dirty;
         self.docs.retain(|doc_id, state| {
             if state.holds_no_events() {
                 if state.in_flight.is_some() {
                     in_flight.push(doc_id.clone());
                 }
+                discarded += 1;
                 return false;
             }
-            if state.counts_toward_gap_only_cap() {
-                // Events wait behind an empty gap batch in flight. The batch is aborted, so
-                // nothing counts after the reset, and the doc's gap flag is raised again to
-                // ride on its next batch, which is now free to start.
-                state.in_flight = None;
+            if state.has_empty_batch() {
+                // Events wait behind an empty gap batch. It is dropped (and aborted, if in
+                // flight), so nothing counts after the reset, and the doc's gap flag is raised
+                // again to ride on its next batch, which is now free to start.
+                if state
+                    .in_flight
+                    .as_ref()
+                    .is_some_and(|batch| batch.events == 0)
+                {
+                    state.in_flight = None;
+                    in_flight.push(doc_id.clone());
+                }
+                state.queue.retain(|batch| !batch.events.is_empty());
                 state.mark_gap(now);
                 dirty.insert(doc_id.clone());
-                in_flight.push(doc_id.clone());
+                kept += 1;
             }
             true
         });
         self.instance = Instance::mint(Some(&self.instance), SystemTime::now());
         tracing::warn!(
-            discarded_docs = gap_only,
+            discarded_docs = discarded,
+            aborted_kept_docs = kept,
             instance_id = %self.instance.id,
             instance_started_at_ms = self.instance.started_at_ms,
             "update webhook gap tracking reset"
@@ -800,8 +816,13 @@ impl Batcher {
 
             if let Some(gap_since) = state.gap_since {
                 let delay = Self::gap_batch_delay(&self.config, state.consecutive_failures);
+                // Only for a doc with nothing open, queued or in flight. Anything else carries
+                // the flag itself once it starts, and an empty batch queued behind a delivery
+                // would start when that one ends, between two checks of the gap-only cap. This
+                // way the doc counts toward the cap from the moment it has an empty batch.
                 if state.open.is_none()
                     && state.queue.is_empty()
+                    && state.in_flight.is_none()
                     && now.saturating_duration_since(gap_since) >= delay
                 {
                     state.queue.push_back(Batch::default());
@@ -1281,8 +1302,11 @@ impl Dispatcher {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         // One future per doc with a batch in flight; resolves to (doc id, acked), or to
-        // `Aborted` when the doc's state was discarded under it.
+        // `Aborted` when the doc's state was discarded under it. Empty gap batches have their
+        // own set: a reset aborts every one of them, and dropping the set frees their bodies
+        // at once rather than when each cancelled future is next polled.
         let mut deliveries = FuturesUnordered::new();
+        let mut empty_deliveries = FuturesUnordered::new();
         let mut abort_handles: HashMap<String, AbortHandle> = HashMap::new();
 
         loop {
@@ -1309,13 +1333,25 @@ impl Dispatcher {
                         self.batcher.finish(&doc_id, acked, Instant::now());
                     }
                 }
+                Some(outcome) = empty_deliveries.next(), if !empty_deliveries.is_empty() => {
+                    let outcome: Result<(String, bool), Aborted> = outcome;
+                    if let Ok((doc_id, acked)) = outcome {
+                        abort_handles.remove(&doc_id);
+                        self.batcher.finish(&doc_id, acked, Instant::now());
+                    }
+                }
                 _ = ticker.tick() => {
-                    // Deliveries of discarded gap-only docs stop here, so the number of empty
-                    // batches in flight stays within the gap-only cap.
-                    for doc_id in self.batcher.tick(Instant::now()) {
-                        if let Some(handle) = abort_handles.remove(&doc_id) {
-                            handle.abort();
+                    // A reset hands back every doc with an empty batch in flight: all of them.
+                    // Dropping the set stops those deliveries and frees their bodies now, so
+                    // the empty bodies in memory stay within the gap-only cap.
+                    let aborted = self.batcher.tick(Instant::now());
+                    if !aborted.is_empty() {
+                        for doc_id in aborted {
+                            if let Some(handle) = abort_handles.remove(&doc_id) {
+                                handle.abort();
+                            }
                         }
+                        empty_deliveries = FuturesUnordered::new();
                     }
                 }
             }
@@ -1323,17 +1359,23 @@ impl Dispatcher {
             for batch in self.batcher.take_startable(Instant::now()) {
                 let deliverer = self.deliverer.clone();
                 let doc_id = batch.doc_id.clone();
+                let empty = batch.events == 0;
                 let (delivery, abort_handle) = abortable(async move {
                     let acked = deliverer.deliver(&batch).await;
                     (batch.doc_id.clone(), acked)
                 });
                 abort_handles.insert(doc_id, abort_handle);
-                deliveries.push(delivery);
+                if empty {
+                    empty_deliveries.push(delivery);
+                } else {
+                    deliveries.push(delivery);
+                }
             }
         }
 
         // Stop retrying: whatever was in flight is attempted once more below.
         drop(deliveries);
+        drop(empty_deliveries);
         self.shutdown().await;
     }
 
@@ -2169,6 +2211,52 @@ mod tests {
         assert!(next.iter().all(|b| b.events == 1 && b.gap_before));
         let instance_id = |b: &PreparedBatch| body(b)["instance_id"].clone();
         assert!(next.iter().all(|b| instance_id(b) == p.batcher.instance.id));
+    }
+
+    #[test]
+    fn no_empty_batch_is_queued_behind_a_delivery_in_flight() {
+        let mut p = Pipeline::new(UpdateWebhookConfig {
+            max_gap_only_docs: 1,
+            ..test_config()
+        });
+        let empties_in_flight = |p: &Pipeline| {
+            p.batcher
+                .docs
+                .values()
+                .filter(|state| state.in_flight.as_ref().is_some_and(|b| b.events == 0))
+                .count()
+        };
+
+        // One gap-only doc, at the cap, with its empty batch in flight.
+        p.shared.mark_gapped("g1");
+        p.advance(Duration::ZERO);
+        p.advance(WINDOW);
+        assert_eq!(p.start_one().events, 0);
+
+        // Another doc has a real batch in flight when it loses an update. The tick leaves the
+        // flag pending instead of queueing an empty batch behind the delivery.
+        p.emit("real", 10);
+        p.advance(WINDOW);
+        let real = p.start_one();
+        p.shared.mark_gapped("real");
+        p.advance(Duration::ZERO);
+        p.advance(WINDOW);
+        assert!(p.batcher.docs["real"].queue.is_empty());
+        assert!(p.batcher.docs["real"].gap_since.is_some());
+
+        // When the real batch ends, no empty batch starts in its wake: that would be a second
+        // one with the cap at one.
+        p.fail(&real);
+        assert!(p.start().is_empty());
+        assert_eq!(empties_in_flight(&p), 1);
+
+        // The next tick counts the doc first: two gap-only docs, over the cap, so gap tracking
+        // resets instead.
+        p.now += Duration::from_millis(1);
+        assert_eq!(p.batcher.tick(p.now), vec!["g1".to_string()]);
+        assert_ne!(p.batcher.instance, test_instance());
+        assert!(p.start().is_empty());
+        assert_eq!(empties_in_flight(&p), 0);
     }
 
     #[test]

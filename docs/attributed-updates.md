@@ -231,7 +231,9 @@ configured value, plus:
   about 19 MiB (an 8 MiB update and its 10.7 MiB body). One at a time, whatever the
   concurrency setting;
 - empty gap batches, which carry no events and are not charged: at most 4096 (the gap-only
-  cap below counts every doc with one waiting or in flight). Each body is about 160 bytes plus
+  cap below counts every doc with one waiting or in flight, and one is created only for a doc
+  with nothing else waiting or in flight; a reset drops every one in flight and frees its body
+  at once). Each body is about 160 bytes plus
   the doc id as JSON, so about 0.8 MiB with short doc ids, 4096 × (160 + doc id length) in
   general. The shutdown flush adds at most one more per concurrent delivery while it runs,
   because it serializes each batch only as it sends it;
@@ -784,7 +786,7 @@ That bookkeeping is bounded. While the receiver rejects everything, every doc th
 ends up remembered as "gapped, nothing else to send". A doc whose empty gap batch is still in
 flight stays in that count even after new updates queue behind it. Once more than 4096 docs are
 in that state the server forgets the ones with nothing else to send, aborts every empty-batch
-delivery, and switches to a fresh
+delivery (freeing their bodies), and switches to a fresh
 `instance_id`, with a strictly greater `instance_started_at_ms`, for every batch it prepares
 from then on. A batch already prepared and being retried (a doc with real updates in flight)
 keeps the old id and the old `instance_started_at_ms`, and can be delivered after batches of
@@ -881,14 +883,14 @@ level; the webhook URL appears only as its host.
 | Level | Message | Fields |
 | --- | --- | --- |
 | info | `attributed updates configuration` | `attributed_tokens`, `shutdown_timeout_seconds`, `update_webhook_enabled`, `update_webhook_host`, `update_webhook_batch_ms`, `update_webhook_max_bytes`, `update_webhook_concurrency`, `update_webhook_ca_file` (whether one is set; the last five only when enabled). Once, at startup. |
-| info | `update webhook dispatcher starting` | `instance_id` |
+| info | `update webhook dispatcher starting` | `instance_id`, `instance_started_at_ms` |
 | info | `minted doc token` | `doc_id`, `attributed`, `actor_requested`, `writer` |
 | debug | `websocket opened with actor` | `doc_id`, `writer`, `has_user_id` |
 | info | `update webhook batch sent` | `doc_id`, `seq_start`, `seq_end`, `events`, `bytes`, `attempt`, `status`, `gap_before` |
 | warn | `update webhook batch retry` | `doc_id`, `seq_start`, `seq_end`, `events`, `bytes`, `attempt`, `status`, `error_kind`, `age_ms`, `retry_after_ms`, `retry_in_ms` |
 | warn | `update webhook batch dropped` | `doc_id`, `reason`, `seq_start`, `seq_end`, `events`, `bytes`, `attempt`, `status`, `age_ms` |
 | warn | `update webhook events dropped` | `oversize`, `budget`, `channel_full`, `closed`, `dropped_events_total`, `held_bytes` |
-| warn | `update webhook gap tracking reset` | `discarded_docs`, `instance_id` (the new one) |
+| warn | `update webhook gap tracking reset` | `discarded_docs` (forgotten: nothing else to send), `aborted_kept_docs` (kept for their updates; only their empty gap batch was dropped), `instance_id` and `instance_started_at_ms` (the new instance's) |
 | warn | `auth request actor too long` (full message: `auth request actor too long; ignored, would be rejected with attributed tokens on`) | `doc_id`, `user_id_bytes`, `writer_bytes`, `max_user_id_bytes`, `max_writer_bytes`. Only with the switch off. |
 | info | `shutdown started` / `shutdown finished` | `budget_ms` on the first, `elapsed_ms` on the second |
 | warn / error | `shutdown stage did not finish in time` | `stage`, `budget_ms`; for `persist` (error): `unsaved_docs`, `workers_left` |
