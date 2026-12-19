@@ -104,7 +104,8 @@ pub struct UpdateWebhookConfig {
     pub max_batch_events: usize,
     /// A batch is closed when it holds this many update bytes; a larger event travels alone.
     pub max_batch_bytes: usize,
-    /// How many closed batches may wait per doc. Overflow drops the oldest.
+    /// How many closed batches may wait per doc. Overflow drops the oldest. At least 1
+    /// ([start] refuses 0).
     pub max_queued_batches: usize,
     /// How many docs may be tracked that hold no events, only an undelivered gap flag. Beyond
     /// this, gap tracking is reset (see [Batcher::enforce_gap_only_cap]).
@@ -530,7 +531,18 @@ impl DocState {
     }
 
     fn has_empty_batch(&self) -> bool {
-        self.queue.iter().any(|batch| batch.events.is_empty())
+        // An empty batch is queued only into an empty queue, with nothing open or in flight
+        // ([Batcher::tick]); later batches go behind it, and batches leave only from the
+        // front. So only the front can be empty, and the check stays O(1) however long the
+        // queues grow during an outage.
+        debug_assert!(self
+            .queue
+            .iter()
+            .skip(1)
+            .all(|batch| !batch.events.is_empty()));
+        self.queue
+            .front()
+            .is_some_and(|batch| batch.events.is_empty())
             || self
                 .in_flight
                 .as_ref()
@@ -1472,6 +1484,14 @@ pub fn start(
     config: UpdateWebhookConfig,
     cancellation_token: CancellationToken,
 ) -> anyhow::Result<(UpdateCallback, impl Future<Output = ()> + Send + 'static)> {
+    // With no room for a closed batch, a doc's batch would be dropped the moment it closed and
+    // the doc, uncounted by the gap-only cap when the cap was checked, could get an empty gap
+    // batch in the same tick: the cap would no longer bound empty batches.
+    anyhow::ensure!(
+        config.max_queued_batches >= 1,
+        "update webhook max_queued_batches must be at least 1, got {}",
+        config.max_queued_batches
+    );
     let shared = Arc::new(Shared::new(config.max_held_bytes));
     let (tx, rx) = mpsc::channel(config.channel_capacity);
     let sink = UpdateSink {
@@ -2257,6 +2277,30 @@ mod tests {
         assert_ne!(p.batcher.instance, test_instance());
         assert!(p.start().is_empty());
         assert_eq!(empties_in_flight(&p), 0);
+    }
+
+    #[tokio::test]
+    async fn start_rejects_a_config_with_no_room_for_a_queued_batch() {
+        let error = start(
+            UpdateWebhookConfig {
+                max_queued_batches: 0,
+                ..test_config()
+            },
+            CancellationToken::new(),
+        )
+        .err()
+        .expect("max_queued_batches = 0 was accepted");
+        assert!(
+            error
+                .to_string()
+                .contains("max_queued_batches must be at least 1"),
+            "{error}"
+        );
+        let one = UpdateWebhookConfig {
+            max_queued_batches: 1,
+            ..test_config()
+        };
+        assert!(start(one, CancellationToken::new()).is_ok());
     }
 
     #[test]

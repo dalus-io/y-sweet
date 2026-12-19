@@ -697,9 +697,11 @@ lost with everything else. There are two signals, and they mean different things
   id went out. The newer id stays the current one, but the late batch's doc still needs a
   resync (rule 2).
 
-Where `gap_before` lands: on the **first batch delivered for that doc after the loss**, whatever
-that batch is. If the doc has later updates, that is the batch carrying them (its own events were
-not lost; the loss was before them). If it has nothing else to send, the server sends an **empty
+Where `gap_before` lands: on the **next batch for that doc whose delivery starts after the server
+records the loss**, whatever that batch is. A batch whose delivery had already started (prepared
+earlier) does not carry it, and may still be acknowledged with `gap_before: false` after the loss;
+the flag comes on the batch after it. If the doc has later updates, the flag rides on the batch
+carrying them (its own events were not lost; the loss was before them). If it has nothing else to send, the server sends an **empty
 batch** (`"events": []`) just to carry the flag, after one batch window (below). Either way the
 flag rides on exactly one acknowledged batch; if that batch is rejected or dropped, the flag moves
 on to the next one.
@@ -938,7 +940,10 @@ What to watch:
   body limit below 12 MiB). `reason=budget` or `channel_full` means the receiver has been down or
   slow long enough to fill the server's memory bound; `held_bytes` shows how full it is.
   `update webhook gap tracking reset` means the receiver has been rejecting batches for more than
-  4096 docs; the per-doc gap signals for those docs are gone, and only the new `instance_id`
-  tells the receiver to resync (rule 2 under [Gaps](#gaps)).
+  4096 docs. Its two counts differ: `discarded_docs` are docs the server forgot, whose per-doc
+  gap signals are **gone for good**, so only the new `instance_id` tells the receiver to resync
+  them (rule 2 under [Gaps](#gaps)); `aborted_kept_docs` are docs kept for their waiting
+  updates, which lost only an empty gap batch: their gap flag is kept and rides on their next
+  batch as `gap_before: true`, so nothing is lost for them.
 
 To see the debug line, raise the level for this crate, e.g. `RUST_LOG=info,y_sweet=debug`.
