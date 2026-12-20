@@ -206,9 +206,10 @@ held anywhere in the pipeline is charged an estimate of the most it occupies the
 
 - 4/3 of its size, because it is sent as base64 (while it waits it is held raw, which is less);
 - the lengths of its doc id and of its actor's `user_id` and `writer`;
-- a fixed 256 bytes for the structures around it and its JSON framing.
+- a fixed 320 bytes for the structures around it and its JSON framing (enough to cover a whole
+  batch's envelope when the batch holds only this event).
 
-So a 1-byte edit is charged about 260 bytes and a 1 MiB update about 1.33 MiB, and the budget
+So a 1-byte edit is charged about 325 bytes and a 1 MiB update about 1.33 MiB, and the budget
 tracks real memory whether the receiver is behind on a few large updates or on hours of tiny
 ones.
 
@@ -229,13 +230,18 @@ configured value, plus:
 - one batch being serialized: its raw and encoded forms coexist for that moment, at most
   about 19 MiB (an 8 MiB update and its 10.7 MiB body). One at a time, whatever the
   concurrency setting;
-- empty gap batches in flight, which carry no events and are not charged: at most 4096 of
-  about 150 bytes, 0.6 MiB;
+- empty gap batches, which carry no events and are not charged: at most 4096 (the gap-only
+  cap below counts every doc with one waiting or in flight, and one is created only for a doc
+  with nothing else waiting or in flight; a reset drops every one in flight and frees its body
+  at once). Each body is about 160 bytes plus
+  the doc id as JSON, so about 0.8 MiB with short doc ids, 4096 × (160 + doc id length) in
+  general. The shutdown flush adds at most one more per concurrent delivery while it runs,
+  because it serializes each batch only as it sends it;
 - allocator overhead, about 15% in practice.
 
 So give the container the budget plus about 15% plus 20 MiB, on top of what the server needs
 for its docs: roughly 320 MiB for the default 256 MiB. The default holds about 190 MiB of
-large updates, or about a million small edits. To fit a smaller container, lower the budget; a
+large updates, or about 800,000 small edits. To fit a smaller container, lower the budget; a
 receiver outage then turns into gaps sooner, which costs attribution, not correctness, as long
 as the receiver resyncs (see [Gaps](#gaps)).
 
@@ -570,6 +576,7 @@ endpoint. The user id is not logged, there or anywhere.
 {
   "doc_id": "my-doc",
   "instance_id": "V1StGXR8_Z5jdHi6B-myT",
+  "instance_started_at_ms": 1794312000000,
   "seq_start": 41,
   "seq_end": 42,
   "gap_before": false,
@@ -587,6 +594,18 @@ endpoint. The user id is not logged, there or anywhere.
 
 - `instance_id`: random. It changes on every process start, and can also change while the
   process runs (see [Gaps](#gaps)). Never assume one id per process.
+- `instance_started_at_ms`: when this `instance_id` was minted, as an integer number of
+  milliseconds since the Unix epoch (the server's wall clock). Every batch sent under one id
+  carries the same value, retries and empty gap batches included. **Ids do not arrive in the
+  order they were minted**: a batch prepared before the id changed keeps retrying under the old
+  id and its old time, and can be delivered after batches of the new id, so the receiver can
+  see an old id for the first time after the new one. Order instances by this value, never by
+  when their batches arrived. The value is guaranteed to increase only **within one process**:
+  an id that replaces another in the same process always has a strictly greater value, even if
+  the clock stood still or went back. Across a restart, or between two servers, it relies on
+  their wall clocks and nothing else (see the limit under rule 2 in [Gaps](#gaps)). A batch
+  without the field comes from an older server: its start
+  time is unknown (see rule 2 under [Gaps](#gaps)).
 - `seq`: unique per `instance_id`, increasing within a doc, **not contiguous** within a doc
   (one counter serves all docs). `(instance_id, seq)` is the idempotency key.
 - `seq_start` / `seq_end`: first and last `seq` in `events`; both `null` when `events` is empty.
@@ -665,16 +684,32 @@ Nothing is spooled to disk. When the server has to give up on updates, it tries 
 receiver instead of pretending. But the record of what was lost lives in memory too, and can be
 lost with everything else. There are two signals, and they mean different things:
 
-- **`gap_before: true`** on a batch means: since the last batch you acknowledged for this doc, at
-  least one update was applied to *this doc* that you were not, and will not be, sent.
-- **An `instance_id` the receiver has not seen before** means: the server lost its in-memory
-  state, through a restart or a reset of its gap tracking (below). It may have lost gaps for
-  **any** doc, not just the one in this batch. A doc whose gap was lost is not told about it
-  separately, and if it is never written again it gets no batch at all.
+- **`gap_before: true`** on a batch means: since the last batch the server saw you acknowledge
+  for this doc, you **may have missed** updates to *this doc*, and they will not be sent again.
+  Resync it. It is a possible gap, not proof of a loss: the server raises it whenever it gives
+  up on a delivery, including one you applied but whose `2xx` never reached the server before
+  its retries ran out, and an empty gap batch you already processed but that a reset (below)
+  aborted. A resync in those cases finds nothing missing, which is harmless.
+- **An `instance_id` the receiver has not seen before, that is newer than every id it knows**
+  (by `instance_started_at_ms`) means: the server lost its in-memory state, through a restart
+  or a reset of its gap tracking (below). It may have lost gaps for **any** doc, not just the
+  one in this batch. A doc whose gap was lost is not told about it separately, and if it is
+  never written again it gets no batch at all.
+- **A batch whose `instance_id` is older than another id the receiver already knows** (by
+  `instance_started_at_ms`), whether or not that older id was seen before, is a late batch: it
+  was prepared before a reset and kept being retried under the old id while batches of the new
+  id went out. The newer id stays the current one, but the late batch's doc still needs a
+  resync (rule 2).
 
-Where `gap_before` lands: on the **first batch delivered for that doc after the loss**, whatever
-that batch is. If the doc has later updates, that is the batch carrying them (its own events were
-not lost; the loss was before them). If it has nothing else to send, the server sends an **empty
+Where `gap_before` lands: on the **next batch for that doc whose delivery starts after the server
+records the loss**, whatever that batch is. A batch whose delivery had already started (prepared
+earlier) does not carry it, and may still be acknowledged with `gap_before: false` after the loss;
+the flag comes on the batch after it. If the doc has later updates, the flag rides on the batch
+carrying them. The flag says only that this doc lost something; it says nothing about **where**
+among the events: the lost update may be older or newer than events in the very batch that
+carries the flag (two updates wait in the channel, a third overflows it, and the first two then
+go out together with `gap_before: true`). Treat it as "resync this doc", never as "the events
+in this batch follow the gap". If the doc has nothing else to send, the server sends an **empty
 batch** (`"events": []`) just to carry the flag, after one batch window (below). Either way the
 flag rides on exactly one acknowledged batch; if that batch is rejected or dropped, the flag moves
 on to the next one.
@@ -682,22 +717,63 @@ on to the next one.
 So the receiver contract is:
 
 1. On `gap_before: true`, resync that doc.
-2. **On an `instance_id` it has not seen before, treat every doc it has received batches for
-   under any other `instance_id` as possibly gapped, and resync each of them**, not only the doc
-   in the batch that carried the new id. With one Y-Sweet server these are the docs seen under
-   the previous id. With several servers the receiver cannot tell which id the new one replaced,
-   so it resyncs every doc it knows that it has not yet seen under the new id; resyncing a doc
-   that had no gap is harmless.
+2. **On every batch (not only the first one of an id), compare its `instance_started_at_ms`
+   with the ids the receiver already knows:**
+   - If a known, live id has a **greater** value, the batch's id is **superseded**: the batch
+     is a late one from before a reset. Keep the newer id as current and **resync this batch's
+     doc**. Do this for every non-duplicate batch from a superseded id, not only the first one
+     seen: the old id can have had batches in flight for several docs, each of which arrives
+     late on its own and each of whose docs needs its own resync.
+   - Otherwise, if the id is one the receiver has not seen before, it is the newest instance:
+     **treat every doc it has received batches for under any older `instance_id` as possibly
+     gapped, and resync each of them**, not only the doc in the batch that carried the new id.
+     The set is cumulative: every doc known under **any** older id, not just the immediately
+     previous one, and including docs the receiver first learned of from a late batch of an
+     id that was already superseded. A receiver that keeps only the previous instance's docs
+     misses those. A simple way to keep it right: when a late batch arrives, resync its doc
+     and record the doc under the **current** instance's set, so the next new instance
+     resyncs it too. Resyncing a doc that had no gap is harmless.
+   - If the batch's id or the id it is compared with lacks the field (an older server), the
+     order is unknown: fall back to arrival order and treat an id not seen before as the newest.
+
+   **This ordering assumes one logical sender per ordering scope**: one Y-Sweet server (one
+   dispatcher) whose instances replace each other. Two independent servers that send to the
+   same receiver are both current at once, and comparing their ids would make the one that
+   started earlier look permanently superseded, so every one of its batches would force a
+   resync. Give each server its own ordering scope (for example its own webhook route, or a
+   scope keyed by which server sent it) and apply this rule within a scope only.
+
+   Never decide which id is current from arrival order when both values are present. Within
+   one process the value strictly increases with every new id. **Across a restart, or between
+   servers, it relies on wall clocks only.** If the clock steps back across a restart, the
+   restarted server's new id can carry a smaller value than the id it replaced, and the
+   receiver classifies it as superseded. Because a superseded batch still resyncs its own doc,
+   that costs a resync of each doc the new instance sends a batch for, which is the right doc.
+   What it does not do is resync the docs known under the id the receiver wrongly believes is
+   newer: gaps the restart lost for those docs go unnoticed until the receiver reconciles them
+   some other way (below). That is the limit of ordering by wall clock.
 
 Resync means: fetch the doc's full state from `GET /d/:doc_id/as-update` and reconcile.
 Attribution for the missed span is lost. Do not try to infer gaps from `seq`; it is not
 contiguous.
 
-Even with that contract one blind spot remains: the new `instance_id` arrives only with the next
-batch the server sends, for any doc. If the server restarts (or resets) and then nothing is
-written anywhere, the receiver hears nothing until something is. A receiver that needs a bound on
+Even with that contract one blind spot remains: the receiver learns of a restart or reset only
+when a batch **prepared under the new `instance_id`** is delivered, for any doc. A batch
+prepared before the reset still carries the old id. A new write is not the only source of such
+a batch: one already queued is prepared under the new id once the batch ahead of it for that
+doc is acknowledged. But until some batch prepared under the new id is delivered (for example,
+the server restarts and nothing is written or queued anywhere, or the receiver keeps rejecting
+everything), the receiver does not know. A receiver that needs a bound on
 how long a lost update can go unnoticed must also reconcile on its own: for example resync a doc
 when it is next opened, or on a schedule.
+
+A second blind spot is a doc the receiver **has never seen**. If a doc's first updates are lost
+before any batch for it is delivered, and its gap state is then discarded by a reset, its next
+batch arrives under the new id with `gap_before: false`. It is in no doc set the receiver keeps
+(it was never delivered under any id), so rule 2 does not resync it either, and nothing in the
+payload says its history is incomplete. A receiver that needs a doc's complete state must
+therefore bootstrap a doc it sees for the first time from the document itself
+(`GET /d/:doc_id/as-update`), not assume the first batch starts at the doc's beginning.
 
 What causes a gap:
 
@@ -716,18 +792,28 @@ receiver learns of the gap without waiting for the next edit. If that batch is r
 server keeps trying with the retry backoff (up to one attempt per 30 s per gapped doc) until one
 is acknowledged, or until the process stops or resets its gap tracking.
 
-That bookkeeping is bounded. While the receiver rejects everything, every doc that is written
-ends up remembered as "gapped, nothing else to send". Once more than 4096 docs are in that state
-the server forgets all of them, aborts their empty-batch deliveries, and switches to a fresh
-`instance_id` for everything it sends from then on. **This drops the per-doc gap signal for those
+That bookkeeping is bounded. While the receiver rejects everything, or the server keeps
+dropping updates (budget, oversize, channel overflow), every doc that loses one ends up remembered as "gapped, nothing else to send". A doc whose empty gap batch is still in
+flight stays in that count even after new updates queue behind it. Once more than 4096 docs are
+in that state the server forgets the ones with nothing else to send, aborts every empty-batch
+delivery (freeing their bodies), and switches to a fresh
+`instance_id`, with a strictly greater `instance_started_at_ms`, for every batch it prepares
+from then on. A batch already prepared and being retried (a doc with real updates in flight)
+keeps the old id and the old `instance_started_at_ms`, and can be delivered after batches of
+the new id; rule 2 above tells it apart by the timestamp and resyncs its doc. **This drops the per-doc gap signal for those
 docs**: none of them gets `gap_before: true` or an empty gap batch afterwards. What is left is the
-new `instance_id` on the next batch sent for any doc, which is why rule 2 above says to resync
+new `instance_id` on the next newly prepared batch for any doc, which is why rule 2 above says to resync
 every doc, not just the one in that batch. `seq` keeps counting across the switch. Docs with
-updates still waiting keep their state and their own `gap_before`; their later batches carry the
-new id. The server logs `update webhook gap tracking reset` when this happens.
+updates the dispatcher already holds (open, queued or in flight) keep their state and their own
+`gap_before` (a doc whose empty batch was aborted gets the flag back on its next batch); their
+later batches carry the new id. That covers only updates the dispatcher had taken in by then.
+An update still in its input channel at the reset does not count: if its doc had nothing else,
+the doc is forgotten with the rest, and the batch that update later goes out in carries the new
+id with `gap_before: false`. For that doc too, the new id is the signal (rule 2). The server logs `update webhook gap tracking reset` when this happens.
 
 The receiver must therefore accept: an empty `events` array, `null` sequence bounds, `actor: null`,
-and an `instance_id` it has never seen.
+an `instance_id` it has never seen, batches (first or later) from an id older than one it already
+knows, and a batch without `instance_started_at_ms`.
 
 ### Shutdown
 
@@ -811,14 +897,14 @@ level; the webhook URL appears only as its host.
 | Level | Message | Fields |
 | --- | --- | --- |
 | info | `attributed updates configuration` | `attributed_tokens`, `shutdown_timeout_seconds`, `update_webhook_enabled`, `update_webhook_host`, `update_webhook_batch_ms`, `update_webhook_max_bytes`, `update_webhook_concurrency`, `update_webhook_ca_file` (whether one is set; the last five only when enabled). Once, at startup. |
-| info | `update webhook dispatcher starting` | `instance_id` |
+| info | `update webhook dispatcher starting` | `instance_id`, `instance_started_at_ms` |
 | info | `minted doc token` | `doc_id`, `attributed`, `actor_requested`, `writer` |
 | debug | `websocket opened with actor` | `doc_id`, `writer`, `has_user_id` |
 | info | `update webhook batch sent` | `doc_id`, `seq_start`, `seq_end`, `events`, `bytes`, `attempt`, `status`, `gap_before` |
 | warn | `update webhook batch retry` | `doc_id`, `seq_start`, `seq_end`, `events`, `bytes`, `attempt`, `status`, `error_kind`, `age_ms`, `retry_after_ms`, `retry_in_ms` |
 | warn | `update webhook batch dropped` | `doc_id`, `reason`, `seq_start`, `seq_end`, `events`, `bytes`, `attempt`, `status`, `age_ms` |
 | warn | `update webhook events dropped` | `oversize`, `budget`, `channel_full`, `closed`, `dropped_events_total`, `held_bytes` |
-| warn | `update webhook gap tracking reset` | `discarded_docs`, `instance_id` (the new one) |
+| warn | `update webhook gap tracking reset` | `discarded_docs` (forgotten: nothing else to send), `aborted_kept_docs` (kept for their updates; only their empty gap batch was dropped), `instance_id` and `instance_started_at_ms` (the new instance's) |
 | warn | `auth request actor too long` (full message: `auth request actor too long; ignored, would be rejected with attributed tokens on`) | `doc_id`, `user_id_bytes`, `writer_bytes`, `max_user_id_bytes`, `max_writer_bytes`. Only with the switch off. |
 | info | `shutdown started` / `shutdown finished` | `budget_ms` on the first, `elapsed_ms` on the second |
 | warn / error | `shutdown stage did not finish in time` | `stage`, `budget_ms`; for `persist` (error): `unsaved_docs`, `workers_left` |
@@ -865,8 +951,22 @@ What to watch:
   `reason=status` points at the receiver (check the `status`: `401` is a secret mismatch, `413` a
   body limit below 12 MiB). `reason=budget` or `channel_full` means the receiver has been down or
   slow long enough to fill the server's memory bound; `held_bytes` shows how full it is.
-  `update webhook gap tracking reset` means the receiver has been rejecting batches for more than
-  4096 docs; the per-doc gap signals for those docs are gone, and only the new `instance_id`
-  tells the receiver to resync (rule 2 under [Gaps](#gaps)).
+  `update webhook gap tracking reset` means more than 4096 docs were waiting to report a gap,
+  which is more than the server tracks: docs with nothing else to send, plus docs whose empty
+  gap batch was still in flight with updates queued behind it. The threshold is on their sum,
+  `discarded_docs + aborted_kept_docs` > 4096, not on `discarded_docs` alone. It does not by itself mean
+  the receiver rejected them: the server's own drops fill the same count. Look at what came
+  before it: `update webhook batch dropped` with `reason=status` (the receiver rejected
+  batches), `reason=retry_age` (a delivery used up its 10-minute retry age: the receiver was unreachable,
+  answered `5xx`/`408`/`429` throughout, or the batch waited that long for a concurrency slot;
+  the drop line's `attempt` and `status` and the `error_kind` and `status` on the `update webhook
+  batch retry` lines before it tell which) or `reason=queue_overflow`,
+  and the `oversize`, `budget` and `channel_full` counts on `update webhook events dropped`
+  (updates the server dropped itself; `held_bytes` shows how full the budget was). Its two
+  counts differ: `discarded_docs` are docs the server forgot, whose per-doc
+  gap signals are **gone for good**, so only the new `instance_id` tells the receiver to resync
+  them (rule 2 under [Gaps](#gaps)); `aborted_kept_docs` are docs kept for their waiting
+  updates, which lost only an empty gap batch: their gap flag is kept and rides on their next
+  batch as `gap_before: true`, so nothing is lost for them.
 
 To see the debug line, raise the level for this crate, e.g. `RUST_LOG=info,y_sweet=debug`.

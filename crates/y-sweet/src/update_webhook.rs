@@ -17,9 +17,17 @@
 //! Nothing here is durable. A batch that cannot be delivered is dropped and the doc's next batch
 //! says so with `gap_before: true`. Gap state lives only in memory, though: a restart, or a reset
 //! of gap tracking (see [Batcher::enforce_gap_only_cap]), discards it, and all that is left is a
-//! new `instance_id` on whatever batch is sent next, for any doc. A doc whose gap was discarded
-//! and that is never written again gets no batch of its own. The receiver therefore has to treat
-//! a new `instance_id` as "every doc may have a gap", not just the doc in that batch.
+//! new `instance_id` on whatever batch is prepared next, for any doc. A doc whose gap was
+//! discarded and that is never written again gets no batch of its own. The receiver therefore
+//! has to treat a new, newest `instance_id` as "every doc may have a gap", not just the doc in
+//! that batch.
+//!
+//! Every batch also carries `instance_started_at_ms`, when its `instance_id` was minted, because
+//! ids do not arrive in the order they were minted: a batch prepared before a reset keeps
+//! retrying under the old id (and old time), and can be delivered after batches of the new one.
+//! A receiver orders instances by that time, never by arrival, and resyncs the doc of every
+//! batch from a superseded id. It strictly increases only within one process; across restarts it
+//! relies on the wall clock alone.
 //!
 //! Update bytes, user ids and the signing secret are never logged, at any level.
 
@@ -96,7 +104,8 @@ pub struct UpdateWebhookConfig {
     pub max_batch_events: usize,
     /// A batch is closed when it holds this many update bytes; a larger event travels alone.
     pub max_batch_bytes: usize,
-    /// How many closed batches may wait per doc. Overflow drops the oldest.
+    /// How many closed batches may wait per doc. Overflow drops the oldest. At least 1
+    /// ([start] refuses 0).
     pub max_queued_batches: usize,
     /// How many docs may be tracked that hold no events, only an undelivered gap flag. Beyond
     /// this, gap tracking is reset (see [Batcher::enforce_gap_only_cap]).
@@ -227,8 +236,11 @@ impl Shared {
 
 /// What every event is charged on top of its payload: the structs that hold it while it waits
 /// (the event, its strings' headers, its slot in a queue) or, once its batch is serialized, its
-/// JSON framing (keys, sequence number, timestamp). Either is well under this.
-const EVENT_OVERHEAD_BYTES: usize = 256;
+/// JSON framing (keys, sequence number, timestamp). Either is well under this. It also covers
+/// the batch envelope (`instance_id`, `instance_started_at_ms`, sequence bounds, ...), so that
+/// even a batch of one event, with every number at its longest, fits in that event's charge
+/// (315 bytes; see `event_cost_covers_base64_strings_and_a_fixed_overhead`).
+const EVENT_OVERHEAD_BYTES: usize = 320;
 
 /// The memory an event is charged against the budget: an estimate of the most it occupies at
 /// any point in the pipeline. Waiting, it is held raw; in flight, as base64 inside a JSON body
@@ -381,20 +393,56 @@ impl std::io::Write for ByteCount {
     }
 }
 
+/// The identity batches are sent under: a random id, and when it was minted.
+///
+/// A rotated id can reach the receiver before a batch still retrying under the id it replaced
+/// (see [Batcher::enforce_gap_only_cap]), so arrival order does not say which is newer. The
+/// receiver compares `started_at_ms` instead, so a replacement must never start at or before
+/// the id it replaces, whatever the wall clock does.
+#[derive(Clone, Debug, PartialEq)]
+struct Instance {
+    id: String,
+    /// Wall clock, milliseconds since the Unix epoch.
+    started_at_ms: u64,
+}
+
+impl Instance {
+    /// A new id, started `now`; when it replaces `previous`, started strictly after it even if
+    /// the clock reads the same or went back.
+    fn mint(previous: Option<&Instance>, now: SystemTime) -> Self {
+        let now_ms = u64::try_from(
+            now.duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX);
+        let started_at_ms = match previous {
+            Some(previous) => now_ms.max(previous.started_at_ms.saturating_add(1)),
+            None => now_ms,
+        };
+        Self {
+            id: nanoid::nanoid!(),
+            started_at_ms,
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct Payload<'a> {
     doc_id: &'a str,
     instance_id: &'a str,
+    instance_started_at_ms: u64,
     seq_start: Option<u64>,
     seq_end: Option<u64>,
     gap_before: bool,
     events: Vec<PayloadEvent<'a>>,
 }
 
-fn prepare(doc_id: &str, instance_id: &str, batch: Batch, gap_before: bool) -> PreparedBatch {
+fn prepare(doc_id: &str, instance: &Instance, batch: Batch, gap_before: bool) -> PreparedBatch {
     let payload = Payload {
         doc_id,
-        instance_id,
+        instance_id: &instance.id,
+        instance_started_at_ms: instance.started_at_ms,
         seq_start: batch.seq_start(),
         seq_end: batch.seq_end(),
         gap_before,
@@ -472,6 +520,35 @@ impl DocState {
                 .is_none_or(|batch| batch.events == 0)
     }
 
+    /// True for a state the gap-only cap counts: one that holds no events, or has an empty gap
+    /// batch queued or in flight, even with events behind it. Every empty batch that exists
+    /// belongs to such a state, so the cap bounds how many there are; empty batches are not
+    /// charged against the byte budget. Were a doc to stop counting the moment an event
+    /// arrived, its empty batch could stay in flight, retrying, for minutes while another
+    /// cap's worth started.
+    fn counts_toward_gap_only_cap(&self) -> bool {
+        self.holds_no_events() || self.has_empty_batch()
+    }
+
+    fn has_empty_batch(&self) -> bool {
+        // An empty batch is queued only into an empty queue, with nothing open or in flight
+        // ([Batcher::tick]); later batches go behind it, and batches leave only from the
+        // front. So only the front can be empty, and the check stays O(1) however long the
+        // queues grow during an outage.
+        debug_assert!(self
+            .queue
+            .iter()
+            .skip(1)
+            .all(|batch| !batch.events.is_empty()));
+        self.queue
+            .front()
+            .is_some_and(|batch| batch.events.is_empty())
+            || self
+                .in_flight
+                .as_ref()
+                .is_some_and(|batch| batch.events == 0)
+    }
+
     fn is_idle(&self) -> bool {
         self.open.is_none()
             && self.queue.is_empty()
@@ -484,7 +561,7 @@ impl DocState {
 struct Batcher {
     config: UpdateWebhookConfig,
     shared: Arc<Shared>,
-    instance_id: String,
+    instance: Instance,
     /// Process-wide, so sequence numbers stay unique when a doc's state is removed and the doc
     /// is written again.
     next_seq: u64,
@@ -509,22 +586,22 @@ enum ShutdownBatch {
 }
 
 impl ShutdownBatch {
-    fn into_prepared(self, doc_id: &str, instance_id: &str) -> Arc<PreparedBatch> {
+    fn into_prepared(self, doc_id: &str, instance: &Instance) -> Arc<PreparedBatch> {
         match self {
             ShutdownBatch::InFlight(prepared) => prepared,
             ShutdownBatch::Queued { batch, gap_before } => {
-                Arc::new(prepare(doc_id, instance_id, batch, gap_before))
+                Arc::new(prepare(doc_id, instance, batch, gap_before))
             }
         }
     }
 }
 
 impl Batcher {
-    fn new(config: UpdateWebhookConfig, shared: Arc<Shared>, instance_id: String) -> Self {
+    fn new(config: UpdateWebhookConfig, shared: Arc<Shared>, instance: Instance) -> Self {
         Self {
             config,
             shared,
-            instance_id,
+            instance,
             next_seq: 1,
             docs: HashMap::new(),
             dirty: HashSet::new(),
@@ -654,7 +731,8 @@ impl Batcher {
         self.reported_drops = counts;
     }
 
-    /// Bounds the states that hold nothing but a gap flag.
+    /// Bounds the states that hold nothing but a gap flag, and with them the empty gap batches
+    /// (see [DocState::counts_toward_gap_only_cap]).
     ///
     /// Such a state lives until a batch carrying its flag is acked, which never happens while
     /// the receiver rejects everything: each doc written during the outage would keep a state,
@@ -662,38 +740,67 @@ impl Batcher {
     /// `instance_id` is replaced. Sequence numbers keep running.
     ///
     /// This loses information on purpose: a discarded doc is never sent its own gap signal. What
-    /// remains is the new `instance_id` on the next batch sent for any doc, and by the payload
-    /// contract a receiver that sees an `instance_id` for the first time must resync every doc it
-    /// knew under earlier ids, not only the doc in that batch. If nothing at all is sent after
-    /// the reset, the receiver learns nothing until something is.
+    /// remains is the new `instance_id` on the next batch prepared for any doc, and by the payload
+    /// contract a receiver that sees a newer `instance_id` for the first time must resync every
+    /// doc it knew under earlier ids, not only the doc in that batch. Until a batch prepared
+    /// under the new id is delivered (from a new write, or a queued batch once the one ahead of
+    /// it is acked), the receiver learns nothing.
     ///
     /// Docs with events open, queued or in flight are kept; their later batches carry the new
-    /// id. Returns the discarded docs that had an (empty) batch in flight, for the dispatcher
-    /// to abort.
-    fn enforce_gap_only_cap(&mut self) -> Vec<String> {
+    /// id. One whose empty gap batch is in flight, with events behind it, has that delivery
+    /// aborted and its gap flag raised again, so its next batch carries `gap_before`. Any other
+    /// batch already in flight keeps the old id and its start time, and may reach the
+    /// receiver after batches under the new id: the new id's strictly later
+    /// `instance_started_at_ms` is how the receiver tells which one is current (and it resyncs
+    /// the late batch's doc). Returns the docs whose (empty) batch in flight the dispatcher must
+    /// abort.
+    fn enforce_gap_only_cap(&mut self, now: Instant) -> Vec<String> {
         let gap_only = self
             .docs
             .values()
-            .filter(|state| state.holds_no_events())
+            .filter(|state| state.counts_toward_gap_only_cap())
             .count();
         if gap_only <= self.config.max_gap_only_docs {
             return Vec::new();
         }
 
         let mut in_flight = Vec::new();
+        let mut discarded = 0usize;
+        let mut kept = 0usize;
+        let dirty = &mut self.dirty;
         self.docs.retain(|doc_id, state| {
-            if !state.holds_no_events() {
-                return true;
+            if state.holds_no_events() {
+                if state.in_flight.is_some() {
+                    in_flight.push(doc_id.clone());
+                }
+                discarded += 1;
+                return false;
             }
-            if state.in_flight.is_some() {
-                in_flight.push(doc_id.clone());
+            if state.has_empty_batch() {
+                // Events wait behind an empty gap batch. It is dropped (and aborted, if in
+                // flight), so nothing counts after the reset, and the doc's gap flag is raised
+                // again to ride on its next batch, which is now free to start.
+                if state
+                    .in_flight
+                    .as_ref()
+                    .is_some_and(|batch| batch.events == 0)
+                {
+                    state.in_flight = None;
+                    in_flight.push(doc_id.clone());
+                }
+                state.queue.retain(|batch| !batch.events.is_empty());
+                state.mark_gap(now);
+                dirty.insert(doc_id.clone());
+                kept += 1;
             }
-            false
+            true
         });
-        self.instance_id = nanoid::nanoid!();
+        self.instance = Instance::mint(Some(&self.instance), SystemTime::now());
         tracing::warn!(
-            discarded_docs = gap_only,
-            instance_id = %self.instance_id,
+            discarded_docs = discarded,
+            aborted_kept_docs = kept,
+            instance_id = %self.instance.id,
+            instance_started_at_ms = self.instance.started_at_ms,
             "update webhook gap tracking reset"
         );
         in_flight
@@ -706,7 +813,7 @@ impl Batcher {
     fn tick(&mut self, now: Instant) -> Vec<String> {
         self.report_drops();
         self.absorb_gapped(now);
-        let aborted = self.enforce_gap_only_cap();
+        let aborted = self.enforce_gap_only_cap(now);
 
         for (doc_id, state) in self.docs.iter_mut() {
             let mut changed = false;
@@ -721,8 +828,13 @@ impl Batcher {
 
             if let Some(gap_since) = state.gap_since {
                 let delay = Self::gap_batch_delay(&self.config, state.consecutive_failures);
+                // Only for a doc with nothing open, queued or in flight. Anything else carries
+                // the flag itself once it starts, and an empty batch queued behind a delivery
+                // would start when that one ends, between two checks of the gap-only cap. This
+                // way the doc counts toward the cap from the moment it has an empty batch.
                 if state.open.is_none()
                     && state.queue.is_empty()
+                    && state.in_flight.is_none()
                     && now.saturating_duration_since(gap_since) >= delay
                 {
                     state.queue.push_back(Batch::default());
@@ -760,7 +872,7 @@ impl Batcher {
                 }
                 let prepared = Arc::new(Self::start_delivery(
                     &self.shared,
-                    prepare(&doc_id, &self.instance_id, batch, gap_before),
+                    prepare(&doc_id, &self.instance, batch, gap_before),
                 ));
                 state.in_flight = Some(prepared.clone());
                 startable.push(prepared);
@@ -1202,8 +1314,11 @@ impl Dispatcher {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         // One future per doc with a batch in flight; resolves to (doc id, acked), or to
-        // `Aborted` when the doc's state was discarded under it.
+        // `Aborted` when the doc's state was discarded under it. Empty gap batches have their
+        // own set: a reset aborts every one of them, and dropping the set frees their bodies
+        // at once rather than when each cancelled future is next polled.
         let mut deliveries = FuturesUnordered::new();
+        let mut empty_deliveries = FuturesUnordered::new();
         let mut abort_handles: HashMap<String, AbortHandle> = HashMap::new();
 
         loop {
@@ -1230,13 +1345,25 @@ impl Dispatcher {
                         self.batcher.finish(&doc_id, acked, Instant::now());
                     }
                 }
+                Some(outcome) = empty_deliveries.next(), if !empty_deliveries.is_empty() => {
+                    let outcome: Result<(String, bool), Aborted> = outcome;
+                    if let Ok((doc_id, acked)) = outcome {
+                        abort_handles.remove(&doc_id);
+                        self.batcher.finish(&doc_id, acked, Instant::now());
+                    }
+                }
                 _ = ticker.tick() => {
-                    // Deliveries of discarded gap-only docs stop here, so the number of empty
-                    // batches in flight stays within the gap-only cap.
-                    for doc_id in self.batcher.tick(Instant::now()) {
-                        if let Some(handle) = abort_handles.remove(&doc_id) {
-                            handle.abort();
+                    // A reset hands back every doc with an empty batch in flight: all of them.
+                    // Dropping the set stops those deliveries and frees their bodies now, so
+                    // the empty bodies in memory stay within the gap-only cap.
+                    let aborted = self.batcher.tick(Instant::now());
+                    if !aborted.is_empty() {
+                        for doc_id in aborted {
+                            if let Some(handle) = abort_handles.remove(&doc_id) {
+                                handle.abort();
+                            }
                         }
+                        empty_deliveries = FuturesUnordered::new();
                     }
                 }
             }
@@ -1244,17 +1371,23 @@ impl Dispatcher {
             for batch in self.batcher.take_startable(Instant::now()) {
                 let deliverer = self.deliverer.clone();
                 let doc_id = batch.doc_id.clone();
+                let empty = batch.events == 0;
                 let (delivery, abort_handle) = abortable(async move {
                     let acked = deliverer.deliver(&batch).await;
                     (batch.doc_id.clone(), acked)
                 });
                 abort_handles.insert(doc_id, abort_handle);
-                deliveries.push(delivery);
+                if empty {
+                    empty_deliveries.push(delivery);
+                } else {
+                    deliveries.push(delivery);
+                }
             }
         }
 
         // Stop retrying: whatever was in flight is attempted once more below.
         drop(deliveries);
+        drop(empty_deliveries);
         self.shutdown().await;
     }
 
@@ -1293,7 +1426,7 @@ impl Dispatcher {
         }
 
         let delivered = AtomicUsize::new(0);
-        let instance_id = self.batcher.instance_id.clone();
+        let instance = self.batcher.instance.clone();
         // The deliveries that were retrying are gone, so every permit is free again; the cap
         // still applies, inside each attempt.
         let concurrency = self
@@ -1304,13 +1437,13 @@ impl Dispatcher {
         let flush = stream::iter(plan).for_each_concurrent(concurrency, |doc| {
             let deliverer = &self.deliverer;
             let delivered = &delivered;
-            let instance_id = &instance_id;
+            let instance = &instance;
             async move {
                 for batch in doc.batches {
                     if Instant::now() >= deadline {
                         break;
                     }
-                    let batch = batch.into_prepared(&doc.doc_id, instance_id);
+                    let batch = batch.into_prepared(&doc.doc_id, instance);
                     if !deliverer.deliver_once(&batch).await {
                         break;
                     }
@@ -1351,6 +1484,14 @@ pub fn start(
     config: UpdateWebhookConfig,
     cancellation_token: CancellationToken,
 ) -> anyhow::Result<(UpdateCallback, impl Future<Output = ()> + Send + 'static)> {
+    // With no room for a closed batch, a doc's batch would be dropped the moment it closed and
+    // the doc, uncounted by the gap-only cap when the cap was checked, could get an empty gap
+    // batch in the same tick: the cap would no longer bound empty batches.
+    anyhow::ensure!(
+        config.max_queued_batches >= 1,
+        "update webhook max_queued_batches must be at least 1, got {}",
+        config.max_queued_batches
+    );
     let shared = Arc::new(Shared::new(config.max_held_bytes));
     let (tx, rx) = mpsc::channel(config.channel_capacity);
     let sink = UpdateSink {
@@ -1358,13 +1499,17 @@ pub fn start(
         shared: shared.clone(),
         max_event_bytes: config.max_event_bytes,
     };
-    let instance_id = nanoid::nanoid!();
-    tracing::info!(instance_id = %instance_id, "update webhook dispatcher starting");
+    let instance = Instance::mint(None, SystemTime::now());
+    tracing::info!(
+        instance_id = %instance.id,
+        instance_started_at_ms = instance.started_at_ms,
+        "update webhook dispatcher starting"
+    );
 
     let dispatcher = Dispatcher {
         rx,
         deliverer: Arc::new(Deliverer::new(config.clone())?),
-        batcher: Batcher::new(config, shared, instance_id),
+        batcher: Batcher::new(config, shared, instance),
         cancellation_token,
     };
     let callback: UpdateCallback = Arc::new(move |event: ObservedUpdate<'_>| sink.offer(event));
@@ -1402,6 +1547,16 @@ mod tests {
         event_cost(&event(doc_id, size))
     }
 
+    /// When the test instance `instance-1` started.
+    const STARTED_AT_MS: u64 = 1_794_312_000_000;
+
+    fn test_instance() -> Instance {
+        Instance {
+            id: "instance-1".to_string(),
+            started_at_ms: STARTED_AT_MS,
+        }
+    }
+
     fn body(batch: &PreparedBatch) -> Value {
         serde_json::from_slice(&batch.body).unwrap()
     }
@@ -1436,7 +1591,7 @@ mod tests {
                     max_event_bytes: config.max_event_bytes,
                 },
                 rx,
-                batcher: Batcher::new(config, shared.clone(), "instance-1".to_string()),
+                batcher: Batcher::new(config, shared.clone(), test_instance()),
                 shared,
                 now: Instant::now(),
             }
@@ -1756,6 +1911,7 @@ mod tests {
             serde_json::json!({
                 "doc_id": "doc",
                 "instance_id": "instance-1",
+                "instance_started_at_ms": STARTED_AT_MS,
                 "seq_start": null,
                 "seq_end": null,
                 "gap_before": true,
@@ -1865,6 +2021,7 @@ mod tests {
             serde_json::json!({
                 "doc_id": "doc",
                 "instance_id": "instance-1",
+                "instance_started_at_ms": STARTED_AT_MS,
                 "seq_start": 1,
                 "seq_end": 3,
                 "gap_before": false,
@@ -1915,7 +2072,7 @@ mod tests {
                 let batches = doc
                     .batches
                     .into_iter()
-                    .map(|batch| batch.into_prepared(&doc.doc_id, "instance-1"))
+                    .map(|batch| batch.into_prepared(&doc.doc_id, &test_instance()))
                     .collect();
                 (doc.doc_id, batches)
             })
@@ -1944,12 +2101,15 @@ mod tests {
         });
         let instance_id =
             |batch: &PreparedBatch| body(batch)["instance_id"].as_str().unwrap().to_string();
+        let started_at =
+            |batch: &PreparedBatch| body(batch)["instance_started_at_ms"].as_u64().unwrap();
 
         // A doc with real work, which also lost an update.
         p.emit("real", 10);
         p.emit("real", 10);
         let real_in_flight = p.start_one();
         assert_eq!(instance_id(&real_in_flight), "instance-1");
+        assert_eq!(started_at(&real_in_flight), STARTED_AT_MS);
         p.shared.mark_gapped("real");
 
         // Three docs that hold nothing but a gap flag: at the cap, nothing happens. Their empty
@@ -1962,9 +2122,15 @@ mod tests {
         let empties = p.start();
         assert_eq!(empties.len(), 3);
         assert!(empties.iter().all(|b| b.events == 0 && b.gap_before));
+        assert!(empties.iter().all(|b| started_at(b) == STARTED_AT_MS));
         p.fail(&empties[0]);
         assert_eq!(p.batcher.docs.len(), 4);
-        assert_eq!(p.batcher.instance_id, "instance-1");
+        assert_eq!(p.batcher.instance, test_instance());
+
+        // The clock reads earlier than the current instance's start (it was stepped back), so
+        // the new instance starts one millisecond after the old one, not at the clock's time.
+        let clock_ahead = unix_seconds() * 1000 + 86_400_000;
+        p.batcher.instance.started_at_ms = clock_ahead;
 
         // A fourth pushes it over: every gap-only state goes, whether its flag is waiting (g1),
         // in flight (g2, g3) or new (g4), and the two in flight are handed back to be aborted.
@@ -1977,8 +2143,14 @@ mod tests {
             p.batcher.docs.keys().collect::<Vec<_>>(),
             vec![&"real".to_string()]
         );
-        let rotated = p.batcher.instance_id.clone();
+        let rotated = p.batcher.instance.id.clone();
         assert_ne!(rotated, "instance-1");
+        assert_eq!(p.batcher.instance.started_at_ms, clock_ahead + 1);
+
+        // The batch that was in flight across the reset keeps the old id and the old start
+        // time: its body was fixed when it was prepared, and every retry resends those bytes.
+        assert_eq!(instance_id(&real_in_flight), "instance-1");
+        assert_eq!(started_at(&real_in_flight), STARTED_AT_MS);
 
         // Nothing more is sent for the discarded docs.
         p.advance(WINDOW * 100);
@@ -1990,6 +2162,7 @@ mod tests {
         let next = p.start_one();
         assert_eq!((seqs(&next), next.gap_before), (vec![2], true));
         assert_eq!(instance_id(&next), rotated);
+        assert_eq!(started_at(&next), clock_ahead + 1);
 
         // A discarded doc that is written again carries no gap flag: the new instance id is all
         // that is left of its gap. (One that is never written again gets nothing; see
@@ -1999,6 +2172,161 @@ mod tests {
         let again = p.start_one();
         assert_eq!((seqs(&again), again.gap_before), (vec![3], false));
         assert_eq!(instance_id(&again), rotated);
+        assert_eq!(started_at(&again), clock_ahead + 1);
+    }
+
+    #[test]
+    fn a_minted_instance_starts_strictly_after_the_one_it_replaces() {
+        let at = |millis: u64| UNIX_EPOCH + Duration::from_millis(millis);
+
+        let first = Instance::mint(None, at(5_000));
+        assert_eq!(first.started_at_ms, 5_000);
+
+        // The clock moved on: its reading is used.
+        let later = Instance::mint(Some(&first), at(9_000));
+        assert_eq!(later.started_at_ms, 9_000);
+        assert_ne!(later.id, first.id);
+
+        // The clock reads the same millisecond, or went back: one past the previous start.
+        assert_eq!(Instance::mint(Some(&later), at(9_000)).started_at_ms, 9_001);
+        assert_eq!(Instance::mint(Some(&later), at(1_000)).started_at_ms, 9_001);
+    }
+
+    #[test]
+    fn an_empty_batch_in_flight_counts_toward_the_cap_with_events_behind_it() {
+        let mut p = Pipeline::new(UpdateWebhookConfig {
+            max_gap_only_docs: 2,
+            ..test_config()
+        });
+
+        // Two gap-only docs, at the cap; their empty batches go out.
+        for doc_id in ["g1", "g2"] {
+            p.shared.mark_gapped(doc_id);
+        }
+        p.advance(Duration::ZERO);
+        p.advance(WINDOW);
+        let empties = p.start();
+        assert_eq!(empties.len(), 2);
+        assert!(empties.iter().all(|b| b.events == 0 && b.gap_before));
+
+        // An edit to each queues behind its empty batch. They still count.
+        p.emit("g1", 10);
+        p.emit("g2", 10);
+        p.advance(WINDOW);
+        assert!(p.start().is_empty());
+        assert_eq!(p.batcher.instance, test_instance());
+
+        // So one more gap-only doc is over the cap: gap tracking resets. g3 is discarded; g1 and
+        // g2 keep their events, their empty batches are handed back to be aborted, and their
+        // gap flags ride on the batches that now start, under the new id.
+        p.shared.mark_gapped("g3");
+        p.now += Duration::from_millis(1);
+        let mut aborted = p.batcher.tick(p.now);
+        aborted.sort();
+        assert_eq!(aborted, vec!["g1".to_string(), "g2".to_string()]);
+        assert_ne!(p.batcher.instance, test_instance());
+        assert!(!p.batcher.docs.contains_key("g3"));
+        let next = p.start();
+        assert_eq!(next.len(), 2);
+        assert!(next.iter().all(|b| b.events == 1 && b.gap_before));
+        let instance_id = |b: &PreparedBatch| body(b)["instance_id"].clone();
+        assert!(next.iter().all(|b| instance_id(b) == p.batcher.instance.id));
+    }
+
+    #[test]
+    fn no_empty_batch_is_queued_behind_a_delivery_in_flight() {
+        let mut p = Pipeline::new(UpdateWebhookConfig {
+            max_gap_only_docs: 1,
+            ..test_config()
+        });
+        let empties_in_flight = |p: &Pipeline| {
+            p.batcher
+                .docs
+                .values()
+                .filter(|state| state.in_flight.as_ref().is_some_and(|b| b.events == 0))
+                .count()
+        };
+
+        // One gap-only doc, at the cap, with its empty batch in flight.
+        p.shared.mark_gapped("g1");
+        p.advance(Duration::ZERO);
+        p.advance(WINDOW);
+        assert_eq!(p.start_one().events, 0);
+
+        // Another doc has a real batch in flight when it loses an update. The tick leaves the
+        // flag pending instead of queueing an empty batch behind the delivery.
+        p.emit("real", 10);
+        p.advance(WINDOW);
+        let real = p.start_one();
+        p.shared.mark_gapped("real");
+        p.advance(Duration::ZERO);
+        p.advance(WINDOW);
+        assert!(p.batcher.docs["real"].queue.is_empty());
+        assert!(p.batcher.docs["real"].gap_since.is_some());
+
+        // When the real batch ends, no empty batch starts in its wake: that would be a second
+        // one with the cap at one.
+        p.fail(&real);
+        assert!(p.start().is_empty());
+        assert_eq!(empties_in_flight(&p), 1);
+
+        // The next tick counts the doc first: two gap-only docs, over the cap, so gap tracking
+        // resets instead.
+        p.now += Duration::from_millis(1);
+        assert_eq!(p.batcher.tick(p.now), vec!["g1".to_string()]);
+        assert_ne!(p.batcher.instance, test_instance());
+        assert!(p.start().is_empty());
+        assert_eq!(empties_in_flight(&p), 0);
+    }
+
+    #[tokio::test]
+    async fn start_rejects_a_config_with_no_room_for_a_queued_batch() {
+        let error = start(
+            UpdateWebhookConfig {
+                max_queued_batches: 0,
+                ..test_config()
+            },
+            CancellationToken::new(),
+        )
+        .err()
+        .expect("max_queued_batches = 0 was accepted");
+        assert!(
+            error
+                .to_string()
+                .contains("max_queued_batches must be at least 1"),
+            "{error}"
+        );
+        let one = UpdateWebhookConfig {
+            max_queued_batches: 1,
+            ..test_config()
+        };
+        assert!(start(one, CancellationToken::new()).is_ok());
+    }
+
+    #[test]
+    fn an_event_behind_an_empty_batch_is_sent_when_the_budget_is_full() {
+        // A long doc id and a budget that one tiny event fills: the empty batch is not charged,
+        // so it neither waits for room nor holds back the event behind it.
+        let doc_id = "d".repeat(512);
+        let mut p = Pipeline::new(UpdateWebhookConfig {
+            max_held_bytes: cost(&doc_id, 1),
+            ..test_config()
+        });
+        p.shared.mark_gapped(&doc_id);
+        p.offer(&doc_id, 1); // reserved, still in the channel
+        assert_eq!(p.shared.held_bytes(), cost(&doc_id, 1));
+        p.advance(Duration::ZERO);
+        p.advance(WINDOW);
+        let empty = p.start_one();
+        assert!(empty.events == 0 && empty.gap_before);
+        p.pump();
+
+        p.ack(&empty);
+        p.advance(WINDOW);
+        let event = p.start_one();
+        assert_eq!((event.events, event.gap_before), (1, false));
+        p.ack(&event);
+        assert_eq!(p.shared.held_bytes(), 0);
     }
 
     #[test]
@@ -2213,6 +2541,10 @@ mod tests {
         assert_eq!(seen[0].body["seq_end"], 2);
         assert!(!seen[0].gap_before());
         assert!(!seen[0].body["instance_id"].as_str().unwrap().is_empty());
+        // When this instance id was minted: at dispatcher start, moments ago, in epoch ms.
+        let started_at = seen[0].body["instance_started_at_ms"].as_u64().unwrap();
+        let age_ms = (unix_seconds() * 1000).abs_diff(started_at);
+        assert!(age_ms <= 5_000, "instance_started_at_ms is {age_ms}ms off");
         assert_settled(&requests, 1).await;
     }
 
@@ -2242,6 +2574,11 @@ mod tests {
         );
         // A retry is the same batch, byte for byte, and nothing was lost.
         assert_eq!(seen[0].raw_body, seen[2].raw_body);
+        let started_at = &seen[0].body["instance_started_at_ms"];
+        assert!(started_at.is_u64());
+        assert!(seen
+            .iter()
+            .all(|r| &r.body["instance_started_at_ms"] == started_at));
         assert!(seen.iter().all(|r| !r.gap_before()));
         seen.iter().for_each(assert_signed);
         assert_settled(&requests, 5).await;
@@ -2272,7 +2609,7 @@ mod tests {
             ..dispatcher_config(dead_url)
         })
         .unwrap();
-        let batch = prepare("doc", "instance-1", Batch::default(), true);
+        let batch = prepare("doc", &test_instance(), Batch::default(), true);
         assert!(matches!(
             deliverer.attempt(&batch).await,
             Attempt::Retryable {
@@ -2502,6 +2839,111 @@ mod tests {
             .expect("dispatcher did not exit")
             .unwrap();
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    /// The case `instance_started_at_ms` exists for: a batch prepared before gap tracking resets
+    /// keeps retrying under the old id, and reaches the receiver after a batch of the new id.
+    #[tokio::test]
+    async fn a_batch_retried_across_a_reset_arrives_late_under_its_old_instance() {
+        use std::sync::atomic::AtomicBool;
+
+        // "old" is unavailable (503, retried) until `accept_old`; the gap docs are rejected
+        // (401, terminal) so they become gap-only; "new" is accepted.
+        let accept_old = Arc::new(AtomicBool::new(false));
+        let (url, requests) = receiver({
+            let accept_old = accept_old.clone();
+            move |_, body| match body["doc_id"].as_str().unwrap() {
+                "old" if accept_old.load(Ordering::SeqCst) => StatusCode::OK,
+                "old" => StatusCode::SERVICE_UNAVAILABLE,
+                "new" => StatusCode::OK,
+                _ => StatusCode::UNAUTHORIZED,
+            }
+        })
+        .await;
+        let running = run(UpdateWebhookConfig {
+            max_gap_only_docs: 2,
+            ..dispatcher_config(url)
+        });
+        let of_doc = |doc_id: &str| -> Vec<Request> {
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.body["doc_id"] == doc_id)
+                .cloned()
+                .collect()
+        };
+        let wait_for = |doc_id: &'static str, count: usize| {
+            let of_doc = &of_doc;
+            async move {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    let seen = of_doc(doc_id);
+                    if seen.len() >= count {
+                        return seen;
+                    }
+                    assert!(Instant::now() < deadline, "timed out waiting for {doc_id}");
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        };
+
+        // A real batch, prepared under the first instance, is retrying.
+        running.emit("old");
+        let old_attempts = wait_for("old", 2).await;
+        let old_instance = old_attempts[0].body["instance_id"].clone();
+        let old_started_at = old_attempts[0].body["instance_started_at_ms"]
+            .as_u64()
+            .unwrap();
+
+        // Three gap-only docs, one over the cap: gap tracking resets and the id rotates.
+        // "old" holds an event, so it keeps its state and its in-flight batch.
+        for doc_id in ["g1", "g2", "g3"] {
+            running.emit(doc_id);
+        }
+        for doc_id in ["g1", "g2", "g3"] {
+            wait_for(doc_id, 1).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        // A batch prepared after the reset is accepted while "old" is still being retried.
+        running.emit("new");
+        let new = wait_for("new", 1).await.remove(0);
+        assert_eq!(new.status, 200);
+        assert_ne!(new.body["instance_id"], old_instance);
+        let new_started_at = new.body["instance_started_at_ms"].as_u64().unwrap();
+        assert!(
+            new_started_at > old_started_at,
+            "new instance started at {new_started_at}, old at {old_started_at}"
+        );
+        let retries_before = of_doc("old").len();
+        assert!(of_doc("old").iter().all(|r| r.status == 503));
+
+        // Now the old batch gets through: after the new instance's batch, still under the old
+        // id and its original start time, byte for byte the body it was first sent with.
+        accept_old.store(true, Ordering::SeqCst);
+        let old_attempts = wait_for("old", retries_before + 1).await;
+        let delivered = old_attempts.last().unwrap();
+        assert_eq!(delivered.status, 200);
+        let order: Vec<_> = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.status == 200)
+            .map(|r| r.body["doc_id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(order, vec!["new", "old"]);
+        assert!(old_attempts.len() > 2, "old was retried only once");
+        for attempt in &old_attempts {
+            assert_signed(attempt);
+            assert_eq!(attempt.raw_body, old_attempts[0].raw_body);
+        }
+        assert_eq!(delivered.body["instance_id"], old_instance);
+        assert_eq!(
+            delivered.body["instance_started_at_ms"].as_u64(),
+            Some(old_started_at)
+        );
+        assert!(old_started_at < new_started_at);
     }
 
     #[tokio::test]
@@ -2921,7 +3363,7 @@ mod tests {
             ..dispatcher_config(url)
         })
         .unwrap();
-        let batch = prepare("doc", "instance-1", Batch::default(), true);
+        let batch = prepare("doc", &test_instance(), Batch::default(), true);
 
         let started = Instant::now();
         assert!(!deliverer.deliver(&batch).await);
@@ -2947,7 +3389,7 @@ mod tests {
             ..test_config()
         })
         .unwrap();
-        let batch = prepare("doc", "instance-1", Batch::default(), true);
+        let batch = prepare("doc", &test_instance(), Batch::default(), true);
 
         // Every slot is taken (by other docs' requests) and never freed.
         let _taken = deliverer.permits.acquire().await.unwrap();
@@ -3085,7 +3527,7 @@ GZuNFD2CfzKu6mHIOnyE
     #[tokio::test]
     async fn a_receiver_behind_a_private_ca_is_trusted_only_with_the_ca_file() {
         let (url, served) = tls_receiver();
-        let batch = prepare("doc", "instance-1", Batch::default(), true);
+        let batch = prepare("doc", &test_instance(), Batch::default(), true);
 
         // Bundled public roots only: the handshake fails, nothing reaches the receiver.
         let without =
@@ -3136,10 +3578,41 @@ GZuNFD2CfzKu6mHIOnyE
             p.advance(WINDOW);
             p.start_one()
         };
-        let envelope = body(&prepare("doc", "instance-1", Batch::default(), false))
+        let envelope = body(&prepare("doc", &test_instance(), Batch::default(), false))
             .to_string()
             .len();
         assert!(batch.body.len() - envelope <= batch.cost);
+
+        // A batch of one event is charged at least its whole body, envelope included, with a
+        // production-length instance id and every number at its longest.
+        let longest = Instance {
+            id: nanoid::nanoid!(),
+            started_at_ms: u64::MAX,
+        };
+        // `null` is longer than `""` and `false` than `true`, and the charge does not count
+        // either, so this is the longest framing there is.
+        let lone = AttributedUpdate {
+            actor: Some(Actor {
+                user_id: None,
+                writer: Some(String::new()),
+            }),
+            ..event("d", 1)
+        };
+        let mut batch = Batch::default();
+        batch.push(SeqEvent {
+            seq: u64::MAX,
+            cost: event_cost(&lone),
+            actor: lone.actor.clone(),
+            update: lone.update.clone(),
+            occurred_at: lone.occurred_at,
+        });
+        let prepared = prepare(&lone.doc_id, &longest, batch, false);
+        assert!(
+            prepared.body.len() <= prepared.cost,
+            "a {}-byte body charged {}",
+            prepared.body.len(),
+            prepared.cost
+        );
     }
 
     #[test]
@@ -3162,9 +3635,9 @@ GZuNFD2CfzKu6mHIOnyE
         assert_eq!(p.shared.drop_counts(), [0, 1, 0, 0]);
 
         assert_eq!(accepted, budget / cost("doc", 1));
-        // Between 250 and 300 bytes each, so the budget is the memory to within the estimate.
+        // Between 300 and 350 bytes each, so the budget is the memory to within the estimate.
         assert!(
-            (budget / 300..=budget / 250).contains(&accepted),
+            (budget / 350..=budget / 300).contains(&accepted),
             "{accepted}"
         );
         // What an event really holds while it waits: the struct plus its heap blocks.
@@ -3271,7 +3744,10 @@ GZuNFD2CfzKu6mHIOnyE
     #[test]
     fn contract_fixtures_match_what_the_sender_produces() {
         const DOC_ID: &str = "contract-doc";
-        const INSTANCE_ID: &str = "contract-instance";
+        let instance = Instance {
+            id: "contract-instance".to_string(),
+            started_at_ms: 1_794_311_000_000,
+        };
         const CONTRACT_SECRET: &str = "contract-secret";
         const TIMESTAMP: u64 = 1_794_312_000;
 
@@ -3304,8 +3780,8 @@ GZuNFD2CfzKu6mHIOnyE
         ));
         batch.push(event(43, None, &[7, 7], 1_500));
 
-        let batch = prepare(DOC_ID, INSTANCE_ID, batch, true);
-        let empty = prepare(DOC_ID, INSTANCE_ID, Batch::default(), true);
+        let batch = prepare(DOC_ID, &instance, batch, true);
+        let empty = prepare(DOC_ID, &instance, Batch::default(), true);
         let mut signature = serde_json::to_string_pretty(&serde_json::json!({
             "secret": CONTRACT_SECRET,
             "timestamp": TIMESTAMP.to_string(),

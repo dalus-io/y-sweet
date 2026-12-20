@@ -1,6 +1,6 @@
 {
-  "batch": "sha256=3af873f5087e3f54d6ce287b5fc4a92598bd2c2fdf785d03001861db4a79c82a",
-  "emptyGapBatch": "sha256=fabbce34e45bc99abe537630c5516716be5aa8a72091e6449ac25548e7489152",
+  "batch": "sha256=1fba590fbc662fd07583e38a11843b1ec4718e9bfc957dcbc20ab81a512f36dd",
+  "emptyGapBatch": "sha256=e57756fcb063a75f3f90f0d2f66645f6ca12d0f40f2a08017b210e1735add1a0",
   "secret": "contract-secret",
   "timestamp": "1794312000"
 }
